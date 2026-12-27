@@ -9,10 +9,12 @@ import time
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
-from fake_orca import Host, LifecycleEvtCode  # noqa: E402
+from fake_orca import PLUGIN, Host, LifecycleEvtCode  # noqa: E402
 
+DATA = pathlib.Path(__file__).parent / "data/two_colours_p1s.3mf"
 SUNLU, GENERIC = "SUNLU PETG @BBL X1C", "Generic PETG"
 BLACK, RED = "#161616", "#F72323"
 
@@ -357,7 +359,7 @@ class Slicing(Case):
         self.slice()
         status = self.state()["status"]
         self.assertTrue(status["ok"])
-        self.assertIn("13.75 g", status["text"])
+        self.assertIn("Last slice needs 14 g", status["text"])
 
     def test_warns_when_short(self):
         self.add("Black", left=10)
@@ -601,7 +603,91 @@ class Spools(Case):
             self.assertEqual(self.host.page(do="import_preview", text=bad)["type"], "error")
 
 
+class Backup(Case):
+    def setUp(self):
+        super().setUp()
+        rows = [{"name": "Black PETG", "preset": SUNLU, "color": BLACK, "remaining": 500}, {"name": "Red PETG", "preset": GENERIC, "color": RED, "remaining": 800}]
+        self.ids = [s["id"] for s in self.host.page(do="add_spool", spools=rows)["spools"]]
+        self.host.page(do="log", id=self.ids[0], grams=20.5, note="By hand")
+
+    def text(self):
+        return self.host.plugin.ledger.backup()
+
+    def weights(self):
+        return {s["name"]: s["remaining"] for s in self.host.page(do="ready")["spools"]}
+
+    def test_a_backup_brings_everything_back(self):
+        self.host.page(do="theme", value="dark")
+        text, before = self.text(), self.host.page(do="ready")
+        self.host.page(do="edit_spool", id=self.ids[0], values={"name": "Changed", "remaining": 1})
+        preview = self.host.page(do="restore_preview", text=text)
+        self.assertEqual((preview["type"], preview["holds"], preview["now"]), ("backup", "2 spools and 1 print", "2 spools and 1 print"))
+        self.assertIn("Changed", self.weights())      # looking at a backup changes nothing
+        after = self.host.page(do="restore", text=text)
+        for key in ("spools", "jobs", "low_g", "theme"):
+            self.assertEqual(after[key], before[key])
+        self.assertTrue(after["replaced"])
+        self.assertIn("Changed", (self.storage / "spool_ledger.json.before-restore").read_text())
+        self.assertEqual(Host(self.storage).page(do="ready")["spools"], before["spools"])
+        self.host.page(do="undo_restore")
+        self.assertEqual(self.weights(), {"Changed": 1, "Red PETG": 800})
+        self.assertEqual(self.host.page(do="undo_restore")["type"], "error")
+
+    def test_a_real_print_survives_a_backup(self):
+        usage = self.host.module.usage_from_3mf(DATA)
+        profile = self.host.module.profile_from_3mf(DATA)
+        ledger = self.host.plugin.ledger
+        job = ledger.add_job("Boxes", usage, profile=profile)
+        ledger.set_stop(job["id"], layer=20)
+        before = json.loads(json.dumps(ledger.data))
+        self.assertTrue(profile)
+        self.host.page(do="restore", text=self.text())
+        self.assertEqual(ledger.data, before)
+
+    def test_a_bad_backup_changes_nothing(self):
+        good, before = json.loads(self.text()), self.weights()
+        spool, job = good["spools"][0], good["jobs"][0]
+        bad = ["", "[]", "{}", (self.storage / "spool_ledger.json").read_text(), self.text()[:-40]]
+        for change in ({"schema": 99}, {"spools": None}, {"spools": [spool, spool]}, {"jobs": [{**job, "lines": [{}]}]},
+                       {"spools": [{**spool, "id": '"><img src=x>'}]}, {"spools": [{**spool, "base_g": "5"}]},
+                       {"spools": [{**spool, "base_g": float("nan")}]}, {"spools": []}, {"jobs": [{**job, "profile": "{"}]}):
+            bad.append(json.dumps({**good, **change}))
+        for text in bad:
+            for step in ("restore_preview", "restore"):
+                with self.subTest(text=text[:60], step=step):
+                    self.assertEqual(self.host.page(do=step, text=text)["type"], "error")
+        self.assertEqual(self.weights(), before)
+
+    def test_a_restore_that_cannot_be_saved_changes_nothing(self):
+        text, before = self.text(), self.weights()
+        self.host.page(do="edit_spool", id=self.ids[0], values={"name": "Black PETG", "remaining": 3})
+        with mock.patch.object(self.host.plugin.ledger, "save", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.host.page(do="restore", text=text)
+        self.assertNotEqual(self.weights(), before)
+        self.assertEqual(self.weights()["Black PETG"], 3)
+
+    def test_saving_a_backup_asks_orca_and_says_where_it_went(self):
+        home = self.root / "home"
+        (home / "Downloads").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+            self.assertIn("not saved", self.host.page(do="backup")["text"])      # not allowed
+            self.assertEqual(len(self.host.denied), 1)
+            self.host.denied.clear()
+            self.host.permissions.setdefault("fs_readwrite", []).append(str(home / "Downloads" / "*"))
+            reply = self.host.page(do="backup")
+        [path] = (home / "Downloads").iterdir()
+        self.assertEqual(reply["type"], "saved")
+        self.assertIn(path.name, reply["text"])
+        self.assertEqual(self.host.page(do="restore_preview", text=path.read_text())["type"], "backup")
+
+
 class Page(Case):
+    def test_the_version_is_the_same_everywhere(self):
+        version = self.host.module.VERSION
+        self.assertIn(f'# version = "{version}"', PLUGIN.read_text())
+        self.assertIn(f"Spool Ledger {version}.", self.host.plugin.get_ui())
+        self.assertNotIn("%VERSION%", self.host.plugin.get_ui())
+
     def test_tab_icon_is_a_file_orca_can_draw(self):
         path = pathlib.Path(self.host.call("get_icon"))
         self.assertEqual((path.parent, path.suffix), (self.storage, ".svg"))

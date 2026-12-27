@@ -43,6 +43,8 @@ def audit(event, args):
     write = event in WRITES or (event == "open" and any(c in (args[1] or "w") for c in "wax+"))
     if (path + os.sep).startswith(host.data_dir + os.sep):
         return
+    if any((path + os.sep).startswith(os.path.realpath(p[:-2]) + os.sep) for p in host.permissions.get("fs_readwrite", [])):
+        return
     granted = [os.path.realpath(p[:-2]) for p in host.permissions.get("fs_read", [])]
     if not write and any((path + os.sep).startswith(p + os.sep) for p in [*granted, STDLIB]):
         return
