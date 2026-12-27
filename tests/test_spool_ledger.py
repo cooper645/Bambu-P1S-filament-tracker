@@ -445,6 +445,14 @@ class Ams(Case):
         self.host.page(do="use", id=old)
         self.assertEqual(self.stock(), {"Black PETG": False, "Fresh": True})
 
+    def test_several_units_and_two_external_spools(self):
+        red = self.add("Red", RED)
+        self.report_ams(("Ext", "PETG", "F72323FF"), ("Ext", "", ""), *[(f"{unit}{n}", "PLA", "0B6CC4FF") for unit in "ABCD" for n in range(1, 5)],
+                        ("HT-A", "PETG", "F72323FF"))
+        trays = self.state()["ams"]
+        self.assertEqual([t["slot"] for t in trays], ["External 1", "External 2"] + [f"{u}{n}" for u in "ABCD" for n in range(1, 5)] + ["HT-A"])
+        self.assertEqual([t["slot"] for t in trays if t["spool"] == red], ["HT-A"])      # not the holder, which is often left set
+
     def test_two_slots_never_share_a_spool(self):
         self.report_ams(("Ext", "PETG", "161616FF"), ("A1", "PETG", "161616FF"), ("A2", "PETG", "161616FF"))
         self.add("Black", preset="", type="PETG")
@@ -593,6 +601,20 @@ class Spools(Case):
 
 
 class Page(Case):
+    def test_theme_is_kept_and_applied_from_the_start(self):
+        self.assertIn('data-theme="system">', self.host.plugin.get_ui())
+        self.assertEqual(self.host.page(do="theme", value="dark")["theme"], "dark")
+        self.assertIn('<html lang="en" data-theme="dark">', self.host.plugin.get_ui())
+        self.assertEqual(self.host.page(do="theme", value="pink")["type"], "error")
+        self.assertEqual(Host(self.storage).page(do="ready")["theme"], "dark")
+
+    def test_matching_refills_share_a_group(self):
+        for name, color in (("Black", BLACK), ("Red", RED), ("Black", BLACK)):
+            self.add(name, color)
+        one, red, two = (s["group"] for s in self.state()["spools"])
+        self.assertEqual(one, two)
+        self.assertNotEqual(one, red)
+
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_script_parses(self):
         script = self.host.plugin.get_ui().split("<script>")[1].split("</script>")[0]
