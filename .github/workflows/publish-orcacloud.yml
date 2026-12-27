@@ -1,0 +1,46 @@
+# Publishes the plugin to Orca Cloud when a GitHub release is published. Setup guide:
+# https://cloud.orcaslicer.com/wiki/#publish-from-github
+name: Publish to Orca Cloud
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+  id-token: write      # proves to Orca Cloud which repository this is, so no secret is stored
+jobs:
+  publish:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    env:
+      PLUGIN_FILE: spool_ledger_any.py
+      PUBLISH_URL: https://api.orcaslicer.com/api/v1/plugin-publish/plugins/328e10b4-36ea-4b25-bd7b-baf0992a6126/releases
+      TAG: ${{ github.event.release.tag_name }}
+      NOTES: ${{ github.event.release.body }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # the version OrcaSlicer embeds
+      - run: python -m unittest discover -s tests
+      - name: Check that the tag is the plugin's version
+        run: |
+          version=$(sed -n 's/^# version = "\(.*\)"$/\1/p' "$PLUGIN_FILE")
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::The release tag is $TAG, but $PLUGIN_FILE says version $version."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Publish
+        run: |
+          token=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -er .value)
+          echo "::add-mask::$token"
+          metadata=$(jq -cn '{version: env.VERSION} + (env.NOTES[:4000] | if . == "" then {} else {changelog: .} end)')
+          status=$(curl -sS -o response.json -w '%{http_code}' -H "Authorization: Bearer $token" \
+            --form-string "metadata=$metadata" -F "files=@$PLUGIN_FILE" "$PUBLISH_URL")
+          # The log is public, so show the reason for a failure but never the whole response.
+          if [ "$status" != 201 ]; then
+            echo "::error::Orca Cloud answered $status: $(jq -r '.error // "no reason given"' response.json 2>/dev/null)"
+            exit 1
+          fi
+          echo "Published $VERSION to Orca Cloud."

@@ -11,7 +11,7 @@ An OrcaSlicer plugin that tracks how much filament is left on each spool. It add
 
 Needs OrcaSlicer 2.5.0 or later. Written for a Bambu Lab P1S with an AMS.
 
-**Status: not yet tried on a real printer.** It has been checked against the OrcaSlicer 2.5.5 source and a simulated Orca, not inside the app.
+**Status: early.** It has tracked and undone a two-filament print on a P1S from OrcaSlicer on a Mac. Failed prints and the low warning have only been tested against a simulated Orca.
 
 ## Install
 
@@ -71,4 +71,11 @@ If something is off, Orca's log folder (**Help > Show Configuration Folder**, th
 python3 -m unittest discover -s tests
 ```
 
-`tests/fake_orca.py` stands in for Orca's `orca` module. Bump `version` in the header of `spool_ledger_any.py` for each release. Keep the filename: Orca uses it to find the saved data, and `any` marks a build for every system.
+`tests/fake_orca.py` stands in for Orca's `orca` module. Keep the filename: Orca uses it to find the saved data, and `any` marks a build for every system.
+
+### Releasing
+
+1. Raise `version` in the header of `spool_ledger_any.py` and merge that to `main`.
+2. Publish a GitHub release from `main` with the same version as its tag, such as `v0.3.0`. Its notes become the changelog.
+
+`publish-orcacloud.yml` then runs the tests and sends the file to Orca Cloud. The version has to be higher than the one there. Pre-releases are not sent. The description and icon are edited on Orca Cloud.
