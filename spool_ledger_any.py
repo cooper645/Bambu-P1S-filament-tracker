@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.2.3"
+# version = "0.2.4"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
