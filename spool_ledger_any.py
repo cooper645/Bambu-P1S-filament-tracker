@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.2.2"
+# version = "0.2.3"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -898,9 +898,14 @@ PAGE = r"""<!DOCTYPE html>
   function jobHtml(j) {
     var when = new Date(j.at * 1000).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}), pct = Math.round(j.fraction * 100);
     var state = !j.lines.length ? "Orca gave no weight, so nothing was deducted" : j.outcome === "stored" && !pct ? "Saved to the printer, not deducted" :
-      j.outcome === "cancelled" && !pct ? "Cancelled, not deducted" : (j.outcome === "failed" ? "Print failed, " : "") + (pct === 0 ? "not deducted" : pct < 100 ? pct + "% deducted" : "deducted");
+      j.outcome === "cancelled" && !pct ? "Cancelled, not deducted" : (j.outcome === "failed" ? "Print failed, " : "") + (pct === 0 ? "undone, nothing deducted" : pct < 100 ? pct + "% deducted" : "deducted");
+    var mine = j.lines.filter(function (l) { return l.spool; }), open = mine.filter(function (l) { return !l.settled; });
+    var sum = open.reduce(function (t, l) { return t + l.grams; }, 0), many = new Set(open.map(function (l) { return l.spool; })).size > 1 ? "spools" : "spool";
+    var again = j.outcome === "stored" || j.outcome === "cancelled" ? "Deduct" : "Deduct again";
+    var help = !mine.length ? "" : !open.length ? "You set the spool's weight after this print, so these buttons no longer change it." :
+      pct ? "Undo puts " + g(sum * j.fraction) + " back on your " + many + "." : again + " takes " + g(sum) + " off your " + many + ".";
     return '<div class="job' + (pct ? "" : " off") + '"><div class="bar"><div class="grow"><div class="name">' + esc(j.name) + '</div><div class="sub muted">' + esc(when + ", " + state) + '</div></div>' +
-      (!j.lines.length ? "" : pct ? btn("part", j.id, "Only part used", "link") + btn("undo", j.id, "Undo") : btn("redo", j.id, "Deduct")) + '</div>' + j.lines.map(function (l, i) {
+      (!j.lines.length ? "" : pct ? btn("part", j.id, "Only part used", "link") + btn("undo", j.id, "Undo") : btn("redo", j.id, again)) + '</div>' + (help ? '<div class="sub muted right">' + help + '</div>' : "") + j.lines.map(function (l, i) {
       var s = l.spool && spool(l.spool);
       return '<div class="line"><span class="num">' + g(l.grams * (j.fraction || 1)) + '</span>' + dot(l.color) + '<span>' + esc(s ? s.name : short(l.preset) || l.type) + '</span>' + (s ? "" : '<span class="muted">no spool</span>') +
         (l.settled ? '<span class="muted">before the last weight you set</span>' : "") + '<button class="link" data-act="move" data-id="' + j.id + '" data-line="' + i + '">' + (s ? "Wrong spool?" : "Pick a spool") + '</button></div>';

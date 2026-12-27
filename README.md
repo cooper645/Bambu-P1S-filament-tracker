@@ -48,6 +48,7 @@ OrcaSlicer 2.5 has no way for a plugin to ask what is in the AMS. Orca does writ
 ## Good to know
 
 - "Sent" is when the weight is deducted. If Orca then sees the print fail or stop, you get a notification with an undo. If Orca was closed at the time, undo it under *Prints*.
+- **Undo** puts a print's weight back on its spools. **Deduct again** takes it off once more. The tab shows the grams under the button.
 - Files saved to the printer without printing are listed but not deducted. Press **Deduct** if you print one.
 - Prints started from the printer's own files have no weight in Orca. Enter them with **More > Log use by hand**.
 - Entering a weight under **Edit** replaces the balance, and earlier prints no longer change it.
@@ -57,7 +58,7 @@ OrcaSlicer 2.5 has no way for a plugin to ask what is in the AMS. Orca does writ
 1. Compare *Loaded in your AMS* with the Device page, then press **Track all**.
 2. Slice a small one-colour print. *Last sliced plate* should show the same grams as Orca.
 3. Send it. The spool should go down by that amount within seconds.
-4. Press **Undo**, then **Deduct**.
+4. Press **Undo**, then **Deduct again**.
 5. Send a two-colour print and check both spools.
 6. Stop a print from the printer while Orca is open. The undo notification should appear.
 7. Set a spool to 1 g and slice. The low warning should appear.
