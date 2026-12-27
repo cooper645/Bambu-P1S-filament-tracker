@@ -1,69 +1,98 @@
 # Spool Ledger
 
-An OrcaSlicer plugin that tracks how much filament is left on each spool. It adds a **Spools** tab.
+**Know how much filament is left on every spool.** Spool Ledger is a free plugin for OrcaSlicer. Each time you send a print, it takes the filament that print needs off the right spool.
 
-- Lists what is loaded in your AMS. Press **Track all**, and that is the whole setup.
-- Deducts the sliced weight, purge included, when a print is sent. Undo it, or charge only part of it.
-- Shows at the top of the tab whether tracking works, or the one thing that is missing.
-- Tracks every spool separately, so two colours of one preset have their own totals.
-- Warns after slicing when a spool is too low for the plate.
-- Stores everything on your computer and makes no network requests.
+![The Spools tab, with the loaded spools and the ones in stock](docs/spools-tab.png)
 
-Needs OrcaSlicer 2.5.0 or later. Written for a Bambu Lab P1S with an AMS.
+You need [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) 2.5.0 or newer. It's made for Bambu Lab printers with an AMS and tested on a P1S with a Mac. You don't need an account or a scale.
 
-**Status: early.** It has tracked and undone a two-filament print on a P1S from OrcaSlicer on a Mac. Failed prints and the low warning have only been tested against a simulated Orca.
+## Set it up
 
-## Install
+You do this once.
 
-1. Download `spool_ledger_any.py`.
-2. In OrcaSlicer, open **Plugins > Browse plugins > Install local plugin** and pick the file.
-3. Activate it and accept the permission request. It asks to read two temp folders, where Orca writes the job it is about to send.
-4. Open the **Device** page once so Orca connects to the printer, then open the **Spools** tab.
-5. Correct the weight of any spool that is not full and press **Track all**.
+1. **Download the plugin.** Open [spool_ledger_any.py](spool_ledger_any.py) and press the download button at the top right of the file.
+2. **Add it to OrcaSlicer.** Open **Plugins**, press **Browse plugins**, choose **Install local plugin**, and pick the file.
+3. **Switch it on.** Tick **Activate** and accept the permission request. It lets the plugin read the print files Orca prepares.
+4. **Connect your printer.** Open Orca's **Device** page and wait until your printer shows up.
+5. **Track your spools.** Open the new **Spools** tab. It lists what is in your AMS. If a spool isn't full, type how many grams are left. A guess is fine. Then press **Track all**.
 
-After that, just print. When you put in a fresh spool of a filament you already track, press **New spool** next to its slot.
+The top of the tab now says **Tracking is on**.
 
-You don't need Filament Inventory. If you want its balances, use **More > Import from Filament Inventory** with its JSON export. Do that before **Track all**, so the same spool is not added twice.
+## Use it
 
-## How it finds the spool
+Slice and print as you always do. The weight comes off when you send the print, including the filament wasted on colour changes.
 
-A filament in a print goes to the spool with the same preset and colour as in Orca's filament list. A slightly different shade still counts if only one spool fits.
+After slicing, **Last sliced plate** shows whether you have enough. If a spool is too low, Orca warns you before you print.
 
-- A spool added from the AMS has a material and colour. The first print that fits fills in its preset.
-- With several identical spools, prints use the last one used until it is empty, then the next. **Use this one** switches.
-- If the colour is too different to be sure, nothing is deducted yet. Orca and the tab ask whether it was the closest loaded spool of that material. Press **Yes, use it** once and the answer is remembered.
-- If no spool of that material is loaded, the tab asks you to track it, pick a spool or ignore it.
+### When you change a spool
 
-**Plugins can't see the AMS slot you pick in Orca's send dialog.** If you map a filament to a different spool there, press **Wrong spool?** under *Prints* afterwards.
+| What you did | What to press |
+|---|---|
+| Loaded a different filament or colour | **Track it** next to the slot. If you already track that spool, it is usually recognised. If not, press **It was in stock** and pick it. |
+| Loaded a new spool of the same filament and colour | **New spool** next to the slot |
+| Went back to an older spool of the same filament and colour | **Use this one** next to that spool |
+| Finished a spool | **Edit**, then **Spool is finished** |
 
-## Where the AMS list comes from
+If the slot shows as empty, set its filament on the Device page first. Printers can't recognise most other brands on their own.
 
-OrcaSlicer 2.5 has no way for a plugin to ask what is in the AMS. Orca does write the slots to its own log each time the printer reports, and the plugin reads the slot, material and colour from there. It keeps nothing else from the log.
+A spool you take out moves to **In stock** and keeps its weight. To add a spool you haven't loaded yet, press **Add spool**. It's easier to wait until you load it, because then the material and colour are filled in for you.
 
-- Orca's log level must be "info" or more detailed. If you have used Orca since version 2.0 to 2.3, yours may still be "warning". Set it under **Help > Troubleshoot Center > Log level**.
-- If the list can't be shown, the tab says why and keeps checking.
-- A slot with no filament set on the Device page shows as empty.
-- If an Orca update changes the log, the list goes away and the tab offers the filaments of your open project instead. Tracking keeps working.
+### When a print goes wrong
 
-## Good to know
+Find it under **Prints**, then:
 
-- "Sent" is when the weight is deducted. If Orca then sees the print fail or stop, you get a notification with an undo. If Orca was closed at the time, undo it under *Prints*.
-- **Undo** puts a print's weight back on its spools. **Deduct again** takes it off once more. The tab shows the grams under the button.
-- Files saved to the printer without printing are listed but not deducted. Press **Deduct** if you print one.
-- Prints started from the printer's own files have no weight in Orca. Enter them with **More > Log use by hand**.
-- Entering a weight under **Edit** replaces the balance, and earlier prints no longer change it.
+| What happened | What to press |
+|---|---|
+| It never started | **Undo**. The filament goes back on the spools. |
+| It stopped partway | **Only part used**, and enter roughly how far it got |
+| It came off the wrong spool | **Wrong spool?**, and pick the right one |
+| You pressed Undo by mistake | **Deduct again** |
 
-## First test on a real printer
+### When it asks you something
 
-1. Compare *Loaded in your AMS* with the Device page, then press **Track all**.
-2. Slice a small one-colour print. *Last sliced plate* should show the same grams as Orca.
-3. Send it. The spool should go down by that amount within seconds.
-4. Press **Undo**, then **Deduct again**.
-5. Send a two-colour print and check both spools.
-6. Stop a print from the printer while Orca is open. The undo notification should appear.
-7. Set a spool to 1 g and slice. The low warning should appear.
+If a print's colour doesn't clearly match one of your spools, nothing is taken off yet. The tab asks, for example, "Was this SUNLU PETG your Yellow PETG?" Press **Yes, use it**, or pick another spool. It remembers your answer.
 
-If something is off, Orca's log folder (**Help > Show Configuration Folder**, then `log`) has the plugin's errors.
+## Questions
+
+**My AMS doesn't show up.**
+The tab tells you why. The most common reason is an Orca setting: open **Help > Troubleshoot Center** and set **Log level** to **info**. The list appears a few seconds later.
+
+**A weight looks wrong.**
+Press **Edit** and enter the right one. Earlier prints no longer change it after that.
+
+**How do I find out what is left on a used spool?**
+Weigh it on a kitchen scale and subtract the weight of the empty spool. You can enter the empty weight once under **Edit > Details**, and the plugin then does the sum for you.
+
+**I started a print from the printer's own screen.**
+Orca doesn't tell the plugin about those. Add the weight under **More > Log use by hand**.
+
+**I picked a different AMS slot while sending the print.**
+Plugins can't see that choice. Press **Wrong spool?** on that print.
+
+**I have two identical spools.**
+Orca can't tell them apart. Prints use the one you used last until it is empty, then the other. **Use this one** switches.
+
+**Can I bring my weights over from Filament Inventory?**
+Yes, with **More > Import from Filament Inventory** and its JSON export. Do that before **Track all**, so no spool is added twice.
+
+**Is my data private?**
+Yes. Everything is saved on your computer, and the plugin never connects to the internet or your printer.
+
+**It still doesn't work.**
+[Open an issue](https://github.com/cooper645/Bambu-P1S-filament-tracker/issues) and say what the box at the top of the tab says. Please don't attach Orca's log files, because they can hold details about your printer.
+
+## Support
+
+Spool Ledger is free. If it saves you a failed print, you can [buy me a coffee](https://buymeacoffee.com/cooper645).
+
+## How it works inside
+
+- **Weights** come from the print file Orca writes to its temporary folder just before sending. The low-spool check reads the sliced G-code.
+- **Spools** are matched by filament preset and colour. A slightly different shade still counts if only one spool fits. A spool added from the AMS gets its preset from the first print that fits.
+- **The AMS list** comes from Orca's own log, because OrcaSlicer 2.5 has no way for a plugin to ask for it. The plugin uses only the slot, material and colour. If an Orca update changes the log, the list goes away, the tab offers the filaments of your open project instead, and tracking keeps working.
+- **"Sent" is not "finished".** If Orca sees a print fail or stop, it shows a notification with an undo. Files stored on the printer without printing are listed but not taken off.
+
+**Tested so far:** two-filament tracking, choosing a spool and undo on a P1S with a Mac. Failed prints and the low-spool warning have only been tested against a simulated Orca.
 
 ## Development
 
