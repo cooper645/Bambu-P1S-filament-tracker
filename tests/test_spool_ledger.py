@@ -681,6 +681,24 @@ class Backup(Case):
         self.assertEqual(self.host.page(do="restore_preview", text=path.read_text())["type"], "backup")
 
 
+class Browser(Case):
+    def test_only_the_two_known_pages_can_be_opened(self):
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(subprocess, "Popen") as run:
+            self.assertIn("Opened", self.host.page(do="open", page="coffee")["text"])
+            run.assert_called_once_with(["open", "https://buymeacoffee.com/cooper645"])
+            self.assertIn("not opened", self.host.page(do="open", page="https://example.com")["text"])
+            self.assertEqual(run.call_count, 1)
+
+    def test_windows_opens_the_address_itself(self):
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(os, "startfile", create=True) as start:
+            self.host.page(do="open", page="report")
+        self.assertIn(f"version={self.host.module.VERSION}", start.call_args.args[0])
+
+    def test_a_no_to_orca_leaves_the_address_to_copy(self):
+        with mock.patch.object(subprocess, "Popen", side_effect=PermissionError):
+            self.assertIn("copy the address", self.host.page(do="open", page="coffee")["text"])
+
+
 class Page(Case):
     def test_the_version_is_the_same_everywhere(self):
         version = self.host.module.VERSION
