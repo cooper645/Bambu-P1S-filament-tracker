@@ -1,4 +1,4 @@
-# Spool Ledger
+# 🧵 Spool Ledger
 
 **Know how much filament is left on every spool.** Spool Ledger is a free plugin for OrcaSlicer. Each time you send a print, it takes the filament that print needs off the right spool.
 
