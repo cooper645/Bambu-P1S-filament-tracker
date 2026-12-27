@@ -31,7 +31,7 @@ You need [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) 2.5.0 or newer. 
 - **Printers of other brands.** OrcaSlicer 2.5 normally doesn't tell plugins when it sends them a print. The same goes for a Bambu Lab printer set to **Use 3rd-party print host**. You can still take the weight off by hand with **Log use**.
 - **Prints that OrcaSlicer didn't send**, such as those started on the printer, in Bambu Studio or in the Bambu Handy app.
 
-Does it work on yours? [Tell us in a short form](https://github.com/cooper645/spool-ledger/issues/new?template=works.yml), so it can move to the confirmed list. You need a free GitHub account, and anyone can read your answers.
+Does it work on yours? [Tell us in a short form](https://github.com/cooper645/spool-ledger/issues/new?template=works.yml), so it can move to the confirmed list. Doesn't it, or is your printer missing here? [Ask for it to be added](https://github.com/cooper645/spool-ledger/issues/new?template=printer.yml). That form asks for what we need to know, but we can't promise that every printer can be added. For both you need a free GitHub account, and anyone can read your answers.
 
 ## Set it up
 
