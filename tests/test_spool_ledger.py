@@ -685,8 +685,8 @@ class Page(Case):
     def test_the_version_is_the_same_everywhere(self):
         version = self.host.module.VERSION
         self.assertIn(f'# version = "{version}"', PLUGIN.read_text())
-        self.assertIn(f"Spool Ledger {version}.", self.host.plugin.get_ui())
-        self.assertNotIn("%VERSION%", self.host.plugin.get_ui())
+        self.assertIn(f"Spool Ledger {version}<", self.host.plugin.get_ui())
+        self.assertNotRegex(self.host.plugin.get_ui(), "%[A-Z]+%")
 
     def test_tab_icon_is_a_file_orca_can_draw(self):
         path = pathlib.Path(self.host.call("get_icon"))

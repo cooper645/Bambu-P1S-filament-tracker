@@ -1125,7 +1125,7 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="system"><head><meta charset="utf-8"><title>Spool Ledger</title>
 <style>
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 22px 26px 60px; font-size: 13px; line-height: 1.45; }
+  body { margin: 0; padding: 22px 26px 64px; font-size: 13px; line-height: 1.45; }
   main { max-width: 820px; margin: 0 auto; }
   h1 { font-size: 19px; margin: 0; } h2 { font-size: 15px; margin: 0; }
   header { padding-bottom: 14px; border-bottom: 2px solid var(--sl-line); } header svg { width: 39px; height: 28px; flex: none; margin-right: 2px; }
@@ -1185,7 +1185,9 @@ PAGE = r"""<!DOCTYPE html>
   .steps { list-style: none; margin: 0; padding: 0; } .steps li { display: flex; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--sl-soft); } .steps div > b { display: block; font-size: 14px; } .steps i { flex: none; width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid var(--sl-outline); display: grid; place-items: center; font-style: normal; font-weight: 700; }
   .steps .done div > b { font-weight: 400; color: var(--sl-muted); } .steps .now i { background: var(--orca-accent); border-color: var(--orca-accent); color: #fff; } .steps .done i { background: #16a34a; border-color: #16a34a; color: #fff; } .area .foot { margin: 0; padding: 11px 0; }
   .swap { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--sl-soft); border-radius: 8px; background: var(--sl-panel); }
-  .veil { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; overflow: auto; }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; padding: 0 26px; background: var(--orca-bg); border-top: 1px solid var(--sl-line); font-size: 12px; } footer > div { display: flex; align-items: center; gap: 2px 14px; max-width: 820px; min-height: 36px; margin: 0 auto; }
+  footer button.link { display: flex; align-items: center; gap: 6px; text-decoration: none; color: var(--sl-muted); font-size: 12px; } footer button.link:hover { color: var(--orca-fg); text-decoration: underline; } .cup { width: 17px; height: 17px; }
+  .veil { z-index: 1; position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; overflow: auto; }
   .sheet { background: var(--orca-bg); color: var(--orca-fg); border: 1px solid var(--orca-border); border-radius: 10px; padding: 18px 20px; width: 440px; max-width: 100%; }
   .sheet h2 { margin: 0 0 14px; padding-bottom: 11px; border-bottom: 1px solid var(--sl-line); } .sheet label { display: block; margin: 10px 0 3px; font-size: 12px; color: var(--sl-muted); }
   .sheet input:not([type=color]):not([type=checkbox]):not([type=file]), .sheet select, .sheet textarea { width: 100%; }
@@ -1199,7 +1201,7 @@ PAGE = r"""<!DOCTYPE html>
 </style></head><body><main>
 <header>%ICON%<h1>Spool Ledger</h1><button class="quiet" data-act="help">How it works</button><button data-act="add">Add spool</button></header>
 <div id="error" role="alert"></div><div id="app"><p class="muted empty">Loading your spools…</p></div>
-</main><div id="modal"></div>
+</main><footer><div><span id="foot" class="grow muted" role="status">Spool Ledger %VERSION%</span><button class="link" data-act="report">Report a problem</button><button class="link" data-act="coffee">%CUP%Buy me a coffee</button></div></footer><div id="modal"></div>
 <script>
 (function () {
   "use strict";
@@ -1371,7 +1373,7 @@ PAGE = r"""<!DOCTYPE html>
       set("Filament Inventory", "Bring in spools from its export file.", btn("import", "", "Import")) +
       (old.length ? set("Finished spools", old.length > 1 ? old.length + " spools you marked as finished." : "1 spool you marked as finished.", btn("fold", "old", isOpen("old") ? "Hide" : "Show").replace("<button", '<button id="x-old" aria-expanded="' + isOpen("old") + '"')) +
         (isOpen("old") ? old.map(function (s) { return '<div class="line">' + dot(s.color) + '<span class="grow">' + esc(s.name) + '</span>' + btn("restore", s.id, "Bring back") + '</div>'; }).join("") : "") : "") +
-      '<p class="sub muted foot">Spool Ledger %VERSION%. Saved on this computer only: ' + esc(S.path) + '</p></details>';
+      '<p class="sub muted foot">Saved on this computer only: ' + esc(S.path) + '</p></details>';
   }
   function render() {
     if (!S) return;
@@ -1437,7 +1439,13 @@ PAGE = r"""<!DOCTYPE html>
       '<p class="sub muted">It keeps its weight and takes the colour set on the printer.</p>', "Use this spool", function () { send({do: "from_stock", id: val("k-spool"), slot: slot}); });
   }
   function copy(text) {      // the clipboard API is not available in every web view Orca uses
-    var e = document.createElement("textarea"); e.value = text; document.body.appendChild(e); e.select(); document.execCommand("copy"); e.remove();
+    var e = document.createElement("textarea"); e.value = text; document.body.appendChild(e); e.select(); var done = document.execCommand("copy"); e.remove(); return done;
+  }
+  var footTimer;
+  function footCopy(address, what) {      // Orca would open a link inside this tab, with no way back
+    clearTimeout(footTimer);
+    $("foot").innerHTML = copy(address) ? what + " address copied. Paste it into your browser." : 'Open this in your browser: <span class="pickable">' + esc(address.slice(8).split("?")[0]) + '</span>';
+    footTimer = setTimeout(function () { $("foot").textContent = "Spool Ledger %VERSION%"; }, 12000);
   }
   function helpSheet() {
     open("How it works", '<p>Spool Ledger keeps count of the filament on each spool. When you send a print, it takes the weight Orca worked out, purge included, off the spools you used.</p>' +
@@ -1483,7 +1491,7 @@ PAGE = r"""<!DOCTYPE html>
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-act]"); if (!b || !S) return;
     var id = b.dataset.id, a = b.dataset.act, p; if (!sheet) { fail(""); saved = ""; }
-    if (a === "copy") { copy(id); b.textContent = "Copied"; } else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
+    if (a === "report") footCopy(REPORT, "Report"); else if (a === "coffee") footCopy("https://buymeacoffee.com/cooper645", "Coffee page"); else if (a === "copy") { copy(id); b.textContent = "Copied"; } else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
     else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "import") importSheet(); else if (a === "restore-file") restoreSheet(); else if (a === "backup") { saved = ""; send({do: "backup"}); } else if (a === "undo-restore") send({do: "undo_restore"});
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? t.type && !t.spool : t.slot === id; }).map(function (t) {
@@ -1526,8 +1534,11 @@ PAGE = r"""<!DOCTYPE html>
 # The plugin
 # ---------------------------------------------------------------------------------------------------
 
-# The tab's icon: two spools at an angle. Orca draws it 20 pixels high on a bar that is dark in both themes,
+# The coffee cup in the footer, and the tab's icon: two spools at an angle. Orca draws it 20 pixels high on a bar that is dark in both themes,
 # or green when the tab is open.
+CUP = '<svg class="cup" viewBox="0 0 18 18" aria-hidden="true"><path d="M3 7.5h9.5v4.8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z" fill="#f2a93b"/>' \
+      '<path d="M3 7.5h9.5v4.8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3zM12.5 8.8h1a2 2 0 0 1 0 4.1h-1.1M6 5.2c-.9-1 .9-1.7 0-2.8M9.5 5.2c-.9-1 .9-1.7 0-2.8" ' \
+      'fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="28" height="20" viewBox="0 0 28 20">
 <ellipse cx="23.2" cy="10" rx="3.4" ry="7.6" fill="#D5D8DA"/>
 <path d="M16.6,4.1H22.7A2.7,5.9,0,0,1,22.7,15.9H16.6Z" fill="#4DB5FF"/>
@@ -1575,7 +1586,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             theme = self.ledger.data["theme"]      # set from the start, so the other theme never flashes up
         except (OSError, UserError):               # the page asks again and shows why
             theme = "system"
-        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1).replace("%ICON%", ICON.strip()).replace("%VERSION%", VERSION)
+        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1).replace("%ICON%", ICON.strip()).replace("%CUP%", CUP).replace("%VERSION%", VERSION)
 
     @property
     def ledger(self):
