@@ -2,7 +2,10 @@
 
 **Know how much filament is left on every spool.** Spool Ledger is a free plugin for OrcaSlicer. Each time you send a print, it takes the filament that print needs off the right spool.
 
-![The Spools tab, with the loaded spools and the ones in stock](docs/spools-tab.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/spools-tab-dark.png">
+  <img alt="The Spools tab, with the loaded spools, the ones in stock and the latest prints" src="docs/spools-tab.png">
+</picture>
 
 You need [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) 2.5.0 or newer. It's made for Bambu Lab printers with an AMS and tested on a P1S with a Mac. You don't need an account or a scale.
 
@@ -13,10 +16,11 @@ You do this once.
 1. **Download the plugin.** Open [spool_ledger_any.py](spool_ledger_any.py) and press the download button at the top right of the file.
 2. **Add it to OrcaSlicer.** Open **Plugins**, press **Browse plugins**, choose **Install local plugin**, and pick the file.
 3. **Switch it on.** Tick **Activate** and accept the permission request. It lets the plugin read the print files Orca prepares.
-4. **Connect your printer.** Open Orca's **Device** page and wait until your printer shows up.
-5. **Track your spools.** Open the new **Spools** tab. It lists what is in your AMS. If a spool isn't full, type how many grams are left. A guess is fine. Then press **Track all**.
+4. **Open the new Spools tab.** It takes you through three short steps: let Orca share your AMS, connect your printer, and track your spools. If a spool isn't full, type how many grams are left. A guess is fine.
 
-The top of the tab now says **Tracking is on**.
+![The three steps in the Spools tab](docs/first-start.png)
+
+When the top of the tab says **Tracking is on**, you're done.
 
 ## Use it
 
@@ -29,7 +33,7 @@ After slicing, the line at the top of the tab says whether you have enough. If a
 | What you did | What to press |
 |---|---|
 | Loaded a different filament or colour | **Track it** next to the slot. If you already track that spool, it is usually recognised. If not, press **It was in stock** and pick it. |
-| Loaded a new spool of the same filament and colour | **New spool** under the slot. With more than one AMS, press **Edit** first. |
+| Loaded a new spool of the same filament and colour | **Edit** under the slot, then **New spool** |
 | Went back to an older spool of the same filament and colour | Open its line under **In stock** and press **Use this one** |
 | Finished a spool | **Edit**, then **Spool is finished** |
 
@@ -83,11 +87,14 @@ Orca can't tell them apart. Prints use the one you used last until it is empty, 
 **Can I bring my weights over from Filament Inventory?**
 Yes, with **Settings and tools > Import** and its JSON export. Do that before **Track all**, so no spool is added twice.
 
+**How do I back up my spools, or move to another computer?**
+Press **Settings and tools > Save a backup**. Orca asks whether the plugin may write that one file, so press **Yes**. The file goes to your Downloads folder. On the other computer, press **Restore** and choose it. A backup replaces the spools and prints that are there, after showing you what is in it, and you can undo that until you close Orca.
+
 **Is my data private?**
-Yes. Everything is saved on your computer, and the plugin never connects to the internet or your printer.
+Yes. Everything is saved on your computer, and the plugin never connects to the internet or your printer. A backup holds your print names, so think before you share one.
 
 **It still doesn't work.**
-[Open an issue](https://github.com/cooper645/Bambu-P1S-filament-tracker/issues) and say what the box at the top of the tab says. Please don't attach Orca's log files, because they can hold details about your printer.
+[Report a problem](https://github.com/cooper645/Bambu-P1S-filament-tracker/issues/new?template=problem.yml) and say what the top of the tab says. Please don't attach Orca's log files or a backup, because they can hold details about your printer and prints.
 
 ## Support
 
@@ -101,7 +108,7 @@ Spool Ledger is free. If it saves you a failed print, you can [buy me a coffee](
 - **Stopped prints** are worked out from the G-code in the print file. When you send a print, the plugin adds up each filament layer by layer, the way Orca does, and uses the result only if it matches Orca's own totals. The layer the print stopped on comes from Orca's log, and the plugin counts half of that layer. This works for the last 10 prints, one plate at a time. Otherwise a percentage takes the same share off every colour.
 - **"Sent" is not "finished".** If a print stops while Orca is closed, it is corrected when Orca next connects to the printer, if the printer still reports it. Files stored on the printer without printing are listed but not taken off.
 
-**Tested so far:** two-filament tracking, choosing a spool and undo on a P1S with a Mac. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Detecting a stopped print, the low-spool warning and more than one AMS have only been tested against a simulated Orca.
+**Tested so far:** two-filament tracking, choosing a spool, undo and swapping a spool on a P1S with a Mac. Saving a backup was tried in OrcaSlicer 2.5.3 on Linux. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Detecting a stopped print, the low-spool warning and more than one AMS have only been tested against a simulated Orca.
 
 ## Development
 
@@ -113,7 +120,11 @@ python3 -m unittest discover -s tests
 
 ### Releasing
 
-1. Raise `version` in the header of `spool_ledger_any.py` and merge that to `main`.
+1. Raise the version in `spool_ledger_any.py`, in the header and in `VERSION`, and merge that to `main`.
 2. Publish a GitHub release from `main` with the same version as its tag, such as `v0.5.0`. Its notes become the changelog.
 
 `publish-orcacloud.yml` then runs the tests and sends the file to Orca Cloud. The version has to be higher than the one there. Pre-releases are not sent. The description and icon are edited on Orca Cloud.
+
+## Licence
+
+[MIT](LICENSE). You can use, change and share the code, as long as you keep the copyright notice.

@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.5.1"
+# version = "0.6.0"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -46,6 +46,7 @@ from datetime import datetime
 
 import orca
 
+VERSION = "0.6.0"            # the same as in the header above
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
@@ -55,6 +56,8 @@ NEAR_COLOR = 48              # RGB distance at which two colours still count as 
 LOG_TAILS = (1 << 20, 1 << 24)  # how much of the end of Orca's log to search, then to retry with
 PROFILES_KEPT = 10           # how many of the newest prints can still be charged by layer
 GCODE_CHUNK = 1 << 23
+LOG_TOO_LOW = "Your AMS can't be shown yet because Orca's log level is too low. In Orca, open Help > " \
+              "Troubleshoot Center and set Log level to info. The list appears here within a few seconds."
 GCODE_EDGE = 1024 * 1024     # the config is at one end of a G-code file and the totals at the other
 
 
@@ -116,6 +119,11 @@ def to_grams(value, what="Weight"):
 
 def show(grams):
     return f"{grams:.2f}".rstrip("0").rstrip(".") + " g"
+
+
+def show_whole(grams):
+    """Whole grams, for an overview. Small amounts keep a decimal, so that they never read as 0 g."""
+    return show(round(grams, 1 if abs(grams) < 10 else None))
 
 
 def new_id():
@@ -422,8 +430,7 @@ def read_ams(storage):
                 if counts:
                     return [], "Your AMS can't be shown: this version of Orca logs it in a form the plugin can't read."
         if not _logs_info(logs[-1], logs[0]):
-            return [], "Your AMS can't be shown yet because Orca's log level is too low. In Orca, open Help > " \
-                       "Troubleshoot Center and set Log level to info. The list appears here within a few seconds."
+            return [], LOG_TOO_LOW
         return [], "Waiting for your printer to report its AMS. Check that it is selected and online on the Device page."
     except (OSError, ValueError) as error:
         return [], f"Your AMS can't be shown: Orca's log could not be read ({error})."
@@ -518,6 +525,7 @@ class Ledger:
         self.lock = threading.RLock()
         self.path = os.path.join(folder, DATA_FILE)
         self.notice = ""
+        self.replaced = None      # what a restored backup took the place of, until Orca closes
         self.data = self._load()
 
     # -- storage --------------------------------------------------------------------------------
@@ -590,6 +598,37 @@ class Ledger:
         if os.path.exists(self.path):
             os.replace(self.path, self.path + ".bak")
         os.replace(temp, self.path)
+
+    # -- backup ---------------------------------------------------------------------------------
+
+    def backup(self):
+        with self.lock:
+            return json.dumps({"backup": "Spool Ledger", "saved_at": time.time(), **self.data}, indent=1, ensure_ascii=False)
+
+    def restore(self, text):
+        """Replace everything with a backup. Nothing changes unless the whole backup is readable."""
+        data = read_backup(text)[0]
+        with self.lock:
+            with open(self.path + ".before-restore", "w", encoding="utf-8") as handle:
+                json.dump(self.data, handle, ensure_ascii=False)
+            self._replace(data, self.data)
+            self.notice = f"Your backup is restored: {contents(data)}."
+
+    def undo_restore(self):
+        with self.lock:
+            if not self.replaced:
+                raise UserError("There is no restored backup to undo.")
+            self._replace(self.replaced, None)
+            self.notice = "The spools you had before the backup are back."
+
+    def _replace(self, data, replaced):
+        old, self.data = self.data, data
+        try:
+            self.save()
+        except OSError:
+            self.data = old
+            raise
+        self.replaced = replaced
 
     # -- balances -------------------------------------------------------------------------------
 
@@ -998,7 +1037,84 @@ class Ledger:
                 spools.append({**spool, "remaining": self.remaining(spool), "group": (twins or [spool])[0]["id"], "twin": len(twins) > 1,
                                "current": len(twins) > 1 and self._current(twins) == spool["id"]})
             return {"spools": spools, "waiting": self.waiting(),
-                    "jobs": jobs, "low_g": self.data["low_g"], "theme": self.data["theme"], "path": self.path, "notice": self.notice}
+                    "jobs": jobs, "low_g": self.data["low_g"], "theme": self.data["theme"], "path": self.path, "notice": self.notice,
+                    "replaced": bool(self.replaced)}
+
+
+# ---------------------------------------------------------------------------------------------------
+# Backups
+# ---------------------------------------------------------------------------------------------------
+
+def contents(data):
+    def count(items, word):
+        return f"{len(items)} {word}" + ("" if len(items) == 1 else "s")
+    return f"{count(data['spools'], 'spool')} and {count(data['jobs'], 'print')}"
+
+
+def read_backup(text):
+    """(ledger data, when it was saved). Takes over known fields only, each checked, since the file may be damaged."""
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        raw = None
+    if not isinstance(raw, dict) or raw.get("backup") != "Spool Ledger":
+        raise UserError("That is not a Spool Ledger backup. Choose a file you made with Save a backup.")
+    try:
+        if raw["schema"] > SCHEMA:
+            raise UserError("That backup comes from a newer Spool Ledger. Update the plugin first.")
+        data = {**Ledger._empty(), "low_g": to_grams(raw["low_g"]),
+                "theme": raw["theme"] if raw["theme"] in ("light", "dark") else "system",
+                "spools": [_backup_spool(spool) for spool in raw["spools"]], "jobs": [_backup_job(job) for job in raw["jobs"]]}
+        known = {spool["id"] for spool in data["spools"]}
+        if len(known) != len(data["spools"]) or len({job["id"] for job in data["jobs"]}) != len(data["jobs"]) \
+                or any(line["spool"] not in known | {None} for job in data["jobs"] for line in job["lines"]):
+            raise ValueError("the spools and prints don't belong together")
+        data["links"] = {str(key): spool for key, spool in raw["links"].items() if spool in known}
+        return data, _number(raw["saved_at"])
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        raise UserError("That backup is damaged, so nothing was changed.") from None
+
+
+def _number(value, low=0.0, high=1e11):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ValueError(f"{value!r} is out of range")
+    return value
+
+
+def _key(value):
+    if not re.fullmatch(r"[0-9a-f]{12}", value):
+        raise ValueError("not an id")
+    return value
+
+
+def _backup_spool(raw):
+    return {"id": _key(raw["id"]), "name": str(raw["name"])[:80], "preset": str(raw["preset"])[:200], "type": str(raw["type"])[:40],
+            "color": norm_color(raw["color"]), **{key: _number(raw[key]) for key in ("full_g", "tare_g", "base_g", "base_at", "created_at")},
+            "retired": raw["retired"] is True, "in_use": raw["in_use"] is True}
+
+
+def _backup_job(raw):
+    job = {"id": _key(raw["id"]), "at": _number(raw["at"]), "name": str(raw["name"]), "device": str(raw["device"]),
+           "kind": str(raw["kind"]), "outcome": str(raw["outcome"]), "fraction": _number(raw["fraction"], 0, 1), "lines": []}
+    for item in raw["lines"]:
+        line = {"slot": int(item["slot"]), "type": str(item["type"]), "preset": str(item["preset"]), "color": norm_color(item["color"]),
+                "grams": _number(item["grams"]), "spool": item["spool"] and _key(item["spool"])}
+        if "assigned_at" in item:
+            line["assigned_at"] = _number(item["assigned_at"])
+        if "share" in item:
+            line["share"] = _number(item["share"], 0, 1)
+        if item.get("ignored") is True:
+            line["ignored"] = True
+        job["lines"].append(line)
+    if raw.get("stop"):
+        job["stop"] = {key: int(raw["stop"][key]) for key in (("at", "of") if "at" in raw["stop"] else ("percent",))}
+    if "profile" in raw:
+        profile = json.loads(raw["profile"])
+        for shares in (shares for kind in profile.values() for shares in kind.values()):
+            for share in shares:
+                _number(share, 0, 1.001)
+        job["profile"] = raw["profile"]
+    return job
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1009,80 +1125,92 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="system"><head><meta charset="utf-8"><title>Spool Ledger</title>
 <style>
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 22px 26px 60px; font-size: 13px; line-height: 1.45; }
+  body { margin: 0; padding: 22px 26px 64px; font-size: 13px; line-height: 1.45; }
   main { max-width: 820px; margin: 0 auto; }
-  h1 { font-size: 19px; margin: 0; } h2 { font-size: 14px; margin: 30px 0 6px; }
+  h1 { font-size: 19px; margin: 0; } h2 { font-size: 15px; margin: 0; }
+  header { padding-bottom: 14px; border-bottom: 2px solid var(--sl-line); } header svg { width: 39px; height: 28px; flex: none; margin-right: 2px; }
+  .area { margin-top: 18px; padding: 0 18px; background: var(--sl-panel); border: 1px solid var(--sl-soft); border-radius: 12px; }
+  .top { display: flex; align-items: center; gap: 12px; min-height: 48px; border-bottom: 1px solid var(--sl-line); } .top h2 { flex: 1; }
+  .area > .row:last-child, .area > .fold:last-child, .area > .body:last-child, .area > .set:last-child, .area > .ask:last-child { border-bottom: 0; }
   header, .bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   header h1, .grow { flex: 1; min-width: 0; }
-  .muted { color: var(--orca-muted); } .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .muted { color: var(--sl-muted); } .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .name { font-weight: 600; overflow-wrap: anywhere; } .sub { font-size: 12px; overflow-wrap: anywhere; }
-  button.quiet { background: transparent; color: var(--orca-fg); border-color: var(--orca-border); }
+  button.quiet { background: transparent; color: var(--orca-fg); border: 1px solid var(--sl-outline); }
   button.link { background: none; border: 0; padding: 2px 4px; color: var(--orca-fg); text-decoration: underline; }
   button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--orca-accent); outline-offset: 1px; }
-  select, input { max-width: 100%; }
-  html { --sl-panel: #f3f5f5; --sl-flange: #dfe4e4; --sl-track: #c3cbcc; --sl-edge: rgba(20,30,32,.55); --sl-low-bg: #fde8d8; --sl-low: #9a3412; }
-  html[data-orca-theme=dark]:not([data-theme=light]), html[data-theme=dark] { --sl-panel: #353538; --sl-flange: #d8d5cb; --sl-track: #8f8d86; --sl-edge: rgba(255,255,255,.65); --sl-low-bg: #5b2c12; --sl-low: #ffd2b0; }
+  select, input, textarea { max-width: 100%; border-color: var(--sl-outline); }
+  /* --sl-line is the accent, softened: it marks the areas and their headings. --sl-soft separates rows, --sl-outline draws buttons. */
+  html { --sl-muted: #5f696c; --sl-panel: #f6f9f9; --sl-line: #8fcac3; --sl-soft: #d6e6e4; --sl-outline: #93aeab; --sl-flange: #dfe4e4; --sl-track: #c3cbcc; --sl-edge: rgba(20,30,32,.55); --sl-low-bg: #fde8d8; --sl-low: #9a3412; }
+  html[data-orca-theme=dark]:not([data-theme=light]), html[data-theme=dark] { --sl-muted: #b0b0b4; --sl-panel: #343437; --sl-line: #2f7f75; --sl-soft: #46524f; --sl-outline: #6f8d88; --sl-flange: #d8d5cb; --sl-track: #8f8d86; --sl-edge: rgba(255,255,255,.65); --sl-low-bg: #5b2c12; --sl-low: #ffd2b0; }
   /* Orca sets these for its own theme. They are only replaced when the user picked the other one here. */
-  html[data-theme=light] { color-scheme: light; --orca-bg: #ffffff; --orca-fg: #262e30; --orca-muted: #626b6e; --orca-border: #dbdbdb; --orca-accent: #009688; }
-  html[data-theme=dark] { color-scheme: dark; --orca-bg: #2d2d31; --orca-fg: #efeff0; --orca-muted: #b0b0b4; --orca-border: #4a4a51; --orca-accent: #00675b; }
+  html[data-theme=light] { color-scheme: light; --orca-bg: #ffffff; --orca-fg: #262e30; --orca-border: #dbdbdb; --orca-accent: #009688; }
+  html[data-theme=dark] { color-scheme: dark; --orca-bg: #2d2d31; --orca-fg: #efeff0; --orca-border: #4a4a51; --orca-accent: #00675b; }
   .status { margin-top: 18px; padding: 14px 16px; border: 1px solid var(--orca-border); border-left: 5px solid #ea580c; border-radius: 8px; }
   .status b { display: block; font-size: 15px; }
-  .on { margin: 12px 0 0; color: var(--orca-muted); } .on b { color: var(--orca-fg); } .on i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #16a34a; margin-right: 8px; }
+  .on { margin: 14px 0 0; color: var(--sl-muted); } .on b { color: var(--orca-fg); } .on i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #16a34a; margin-right: 8px; }
   .warn { display: flex; gap: 6px 22px; align-items: center; flex-wrap: wrap; margin-top: 14px; padding: 10px 16px; background: var(--sl-low-bg); color: var(--sl-low); border-radius: 7px; } .warn b { margin-right: auto; } .warn .dot { margin-right: 7px; }
   .low { display: inline-block; background: var(--sl-low-bg); color: var(--sl-low); border-radius: 4px; padding: 1px 8px; font-size: 12px; font-weight: 600; }
-  .note { margin-top: 12px; padding: 12px 16px; border: 1px solid var(--orca-border); border-radius: 8px; }
+  .note { margin-top: 12px; padding: 12px 16px; border: 1px solid var(--sl-soft); border-radius: 8px; }
   .status.ok { border-left-color: #16a34a; } .status b { display: block; font-size: 15px; }
-  .ask { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--orca-border); }
+  .ask { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--sl-soft); }
   .ask .grow { min-width: 200px; } .ask input { width: 74px; text-align: right; }
   .dot { display: inline-block; flex: none; width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--sl-edge); vertical-align: -2px; }
   .dot.none { background: repeating-linear-gradient(45deg, transparent 0 3px, rgba(128,128,128,.6) 3px 4px); }
-  .ams { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); background: var(--sl-panel); border-radius: 14px; padding: 14px 0; }
-  .bay { text-align: center; padding: 0 8px; min-width: 0; } .bay + .bay { border-left: 1px solid var(--orca-border); } .bay .name { min-height: 19px; }
-  .bay .at { color: var(--orca-muted); font-weight: 600; margin-bottom: 6px; } .bay .sub { min-height: 24px; padding-top: 2px; } .bay input { width: 66px; text-align: right; } .bay .weight { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.35; }
+  .ams { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0 -18px; padding: 16px 0; }
+  .bay { text-align: center; padding: 0 8px; min-width: 0; } .bay + .bay { border-left: 1px solid var(--sl-soft); } .bay .name { min-height: 19px; }
+  .bay .at { color: var(--sl-muted); font-weight: 600; margin-bottom: 6px; } .bay .sub { min-height: 24px; padding-top: 2px; } .bay input { width: 66px; text-align: right; } .bay .weight { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.35; }
   .bay .acts { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 4px; margin-top: 6px; } .bay label { display: block; margin-top: 4px; }
   .ring { display: block; width: 128px; max-width: 100%; margin: 0 auto 8px; } .ring .flange { fill: var(--sl-flange); } .ring .track { fill: var(--sl-track); } .ring .fil { stroke: rgba(20,30,32,.5); } .ring .hub { fill: var(--sl-panel); } .ring text { fill: var(--orca-fg); font-size: 15px; font-weight: 700; text-anchor: middle; }
   .ring.none .flange { fill: none; stroke: var(--sl-track); stroke-width: 2; stroke-dasharray: 5 5; }
-  .units { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; } .unit { background: var(--sl-panel); border-radius: 12px; padding: 10px 0; min-width: 0; } .unit h3 { font-size: 13px; margin: 0 14px 8px; }
+  .units { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; } .units { padding: 16px 0; } .ams + .units { border-top: 1px solid var(--sl-soft); } .unit { border: 1px solid var(--sl-soft); border-radius: 10px; padding: 10px 0; min-width: 0; } .unit h3 { font-size: 13px; margin: 0 14px 8px; }
   .unit:last-child:nth-child(odd) { grid-column: 1 / -1; justify-self: center; width: calc(50% - 6px); } .unit.many { width: 100% !important; }
   .unit.single .ams { grid-template-columns: repeat(auto-fit, minmax(84px, 100px)); justify-content: center; }
-  .unit .ams { background: none; border-radius: 0; padding: 0; } .unit .bay { padding: 0 4px; } .unit .bay .name { font-size: 12px; line-height: 1.3; min-height: 31px; display: flex; align-items: center; justify-content: center; } .unit .weight { font-size: 14px; } .unit .ring { width: 66px; margin-bottom: 5px; } .unit .ring text { font-size: 21px; } .unit .ring .full { font-size: 17px; } .unit .bay .at { margin-bottom: 3px; font-size: 12px; } .unit .low { padding: 1px 5px; font-size: 11px; } .unit button { padding: 3px 8px; font-size: 12px; } .unit .acts { margin-top: 2px; }
-  .right { text-align: right; } .head h2 { margin-bottom: 10px; } .head button { margin-top: 18px; }
-  .row { display: grid; grid-template-columns: 12px 14px minmax(0, 1fr) 150px 40px 76px 82px; gap: 11px; align-items: center; min-height: 50px; padding: 5px 0; border-bottom: 1px solid var(--orca-border); }
+  .unit .ams { margin: 0; padding: 0; } .unit .bay { padding: 0 4px; } .unit .bay .name { font-size: 12px; line-height: 1.3; min-height: 31px; display: flex; align-items: center; justify-content: center; } .unit .weight { font-size: 14px; } .unit .ring { width: 66px; margin-bottom: 5px; } .unit .ring text { font-size: 21px; } .unit .ring .full { font-size: 17px; } .unit .bay .at { margin-bottom: 3px; font-size: 12px; } .unit .low { padding: 1px 5px; font-size: 11px; } .unit button { padding: 3px 8px; font-size: 12px; } .unit .acts { margin-top: 2px; }
+  .right { text-align: right; } 
+  .row { display: grid; grid-template-columns: 12px 14px minmax(0, 1fr) 150px 40px 76px 82px; gap: 11px; align-items: center; min-height: 50px; padding: 5px 0; border-bottom: 1px solid var(--sl-soft); }
   .row .num, .fold .num { font-weight: 600; text-align: right; } .row .muted.num { font-weight: 400; } .row > :last-child { text-align: right; } .row.kid { padding-left: 38px; } .row.kid .name { font-weight: 400; } .row .low { margin-left: 6px; }
   .gauge { height: 12px; border-radius: 6px; border: 1.5px solid var(--sl-edge); background: var(--sl-track); overflow: hidden; } .gauge i { display: block; height: 100%; box-shadow: 1.5px 0 0 var(--sl-edge); }
-  button.fold { width: 100%; background: none; border: 0; border-bottom: 1px solid var(--orca-border); border-radius: 0; color: var(--orca-fg); text-align: left; } button.fold.row { padding: 5px 0; }
+  button.fold { width: 100%; background: none; border: 0; border-bottom: 1px solid var(--sl-soft); border-radius: 0; color: var(--orca-fg); text-align: left; } button.fold.row { padding: 5px 0; }
   .chev { width: 12px; height: 12px; display: block; } [aria-expanded=true] > .chev { transform: rotate(90deg); }
   .fold.job { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto 76px 130px; gap: 11px; align-items: center; min-height: 44px; padding: 5px 0; } .fold.job[aria-expanded=true] { border-bottom-color: transparent; }
-  .job .muted, .job .flag { margin-left: 8px; } .dots { display: flex; } .dots .dot + .dot { margin-left: -4px; } .when { color: var(--orca-muted); text-align: right; }
-  .body { padding: 0 0 14px 23px; border-bottom: 1px solid var(--orca-border); } .body .act { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
+  .job .muted, .job .flag { margin-left: 8px; } .dots { display: flex; } .dots .dot + .dot { margin-left: -4px; } .when { color: var(--sl-muted); text-align: right; }
+  .body { padding: 0 0 14px 23px; border-bottom: 1px solid var(--sl-soft); } .body .act { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
   .flag { color: #d9480f; color: color-mix(in srgb, #e8590c 72%, var(--orca-fg)); font-weight: 600; }
   .line { display: flex; align-items: center; gap: 8px; margin-top: 5px; flex-wrap: wrap; } .line .num { min-width: 64px; text-align: right; font-weight: 600; }
-  details { margin-top: 26px; } summary { cursor: pointer; font-weight: 600; }
-  .set { display: flex; align-items: center; justify-content: space-between; gap: 8px 20px; flex-wrap: wrap; padding: 11px 0; border-bottom: 1px solid var(--orca-border); } .set > :first-child { flex: 1; min-width: 200px; } .set input { width: 74px; text-align: right; }
-  .seg { display: flex; border: 1px solid var(--orca-border); border-radius: 6px; overflow: hidden; } .seg button { border: 0; border-radius: 0; padding: 6px 15px; } .seg button + button { border-left: 1px solid var(--orca-border); } .seg button:focus-visible { outline-offset: -3px; }
-  .empty { padding: 10px 0; margin: 0; }
-  .veil { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; overflow: auto; }
+  summary { cursor: pointer; font-weight: 600; } #more > summary { display: flex; align-items: center; gap: 11px; min-height: 48px; list-style: none; } #more > summary::-webkit-details-marker { display: none; } #more[open] > summary { border-bottom: 1px solid var(--sl-line); } #more[open] .chev { transform: rotate(90deg); }
+  .set { display: flex; align-items: center; justify-content: space-between; gap: 8px 20px; flex-wrap: wrap; padding: 11px 0; border-bottom: 1px solid var(--sl-soft); } .set > :first-child { flex: 1; min-width: 200px; } .set input { width: 74px; text-align: right; }
+  .seg { display: flex; border: 1px solid var(--sl-outline); border-radius: 6px; overflow: hidden; } .seg button, .seg button.quiet { border: 0; border-radius: 0; padding: 6px 15px; } .seg button + button, .seg button.quiet + button { border-left: 1px solid var(--sl-outline); } .seg button:focus-visible { outline-offset: -3px; }
+  .pickable { user-select: all; -webkit-user-select: all; overflow-wrap: anywhere; } .empty { padding: 10px 0; margin: 0; } .note button { margin-left: 8px; } .note.ok { border-left: 5px solid #16a34a; }
+  .steps { list-style: none; margin: 0; padding: 0; } .steps li { display: flex; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--sl-soft); } .steps div > b { display: block; font-size: 14px; } .steps i { flex: none; width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid var(--sl-outline); display: grid; place-items: center; font-style: normal; font-weight: 700; }
+  .steps .done div > b { font-weight: 400; color: var(--sl-muted); } .steps .now i { background: var(--orca-accent); border-color: var(--orca-accent); color: #fff; } .steps .done i { background: #16a34a; border-color: #16a34a; color: #fff; } .area .foot { margin: 0; padding: 11px 0; }
+  .swap { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--sl-soft); border-radius: 8px; background: var(--sl-panel); }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; padding: 0 26px; background: var(--orca-bg); border-top: 1px solid var(--sl-line); font-size: 12px; } footer > div { display: flex; align-items: center; gap: 2px 14px; max-width: 820px; min-height: 36px; margin: 0 auto; }
+  footer button.link { display: flex; align-items: center; gap: 6px; text-decoration: none; color: var(--sl-muted); font-size: 12px; } footer button.link:hover { color: var(--orca-fg); text-decoration: underline; } .cup { width: 17px; height: 17px; }
+  .veil { z-index: 1; position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; overflow: auto; }
   .sheet { background: var(--orca-bg); color: var(--orca-fg); border: 1px solid var(--orca-border); border-radius: 10px; padding: 18px 20px; width: 440px; max-width: 100%; }
-  .sheet h2 { margin: 0 0 12px; } .sheet label { display: block; margin: 10px 0 3px; font-size: 12px; color: var(--orca-muted); }
+  .sheet h2 { margin: 0 0 14px; padding-bottom: 11px; border-bottom: 1px solid var(--sl-line); } .sheet label { display: block; margin: 10px 0 3px; font-size: 12px; color: var(--sl-muted); }
   .sheet input:not([type=color]):not([type=checkbox]):not([type=file]), .sheet select, .sheet textarea { width: 100%; }
   .sheet input[type=color] { width: 52px; height: 30px; padding: 2px; } .sheet details { margin-top: 16px; }
   .sheet .bar { margin-top: 18px; justify-content: flex-end; }
-  .sheet label.pick { display: flex; gap: 8px; align-items: center; margin: 0; padding: 9px 0; font-size: 13px; border-bottom: 1px solid var(--orca-border); }
+  .sheet label.pick { display: flex; gap: 8px; align-items: center; margin: 0; padding: 9px 0; font-size: 13px; border-bottom: 1px solid var(--sl-soft); }
   .sheet.wide { width: 620px; } .sheet h3 { font-size: 13px; margin: 16px 0 4px; } .sheet ul, .sheet ol { margin: 0; padding-left: 20px; } .sheet li { margin: 4px 0; }
   @media (max-width: 700px) { .units { grid-template-columns: minmax(0, 1fr); } .unit { width: 100% !important; } }
   @media (max-width: 620px) { .big { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 18px; } .big .bay:nth-child(3) { border-left: 0; }
     .row { grid-template-columns: 12px 14px minmax(0, 1fr) 40px 70px 82px; } .row .gauge { display: none; } .row.kid { padding-left: 20px; } .fold.job { grid-template-columns: 12px minmax(0, 1fr) auto 70px; } .fold.job .when { display: none; } }
 </style></head><body><main>
-<header><h1>Spool Ledger</h1><button class="quiet" data-act="help">How it works</button><button data-act="add">Add spool</button></header>
+<header>%ICON%<h1>Spool Ledger</h1><button class="quiet" data-act="help">How it works</button><button data-act="add">Add spool</button></header>
 <div id="error" role="alert"></div><div id="app"><p class="muted empty">Loading your spools…</p></div>
-</main><div id="modal"></div>
+</main><footer><div><span id="foot" class="grow muted" role="status">Spool Ledger %VERSION%</span><button class="link" data-act="report">Report a problem</button><button class="link" data-act="coffee">%CUP%Buy me a coffee</button></div></footer><div id="modal"></div>
 <script>
 (function () {
   "use strict";
-  var S = null, all = false, more = false, sheet = null, unfolded = {};
+  var S = null, all = false, more = false, sheet = null, unfolded = {}, saved = "";
   var $ = function (id) { return document.getElementById(id); };
   function esc(v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); }
   function g(v) { return (Math.round(v * 100) / 100).toLocaleString(undefined, {maximumFractionDigits: 2}) + " g"; }
+  function g0(v) { return Math.abs(v) < 10 ? (Math.round(v * 10) / 10).toLocaleString() + " g" : Math.round(v).toLocaleString() + " g"; }      // whole grams for the overview
+  function area(title, aside, html) { return '<section class="area"><div class="top"><h2>' + title + '</h2>' + (aside || "") + '</div>' + html + '</section>'; }
   function send(m) { orca.postMessage(m); }
   function dot(c) { return '<span class="dot' + (c ? '" style="background:' + esc(c) : ' none') + '"></span>'; }
   function spool(id) { return S.spools.find(function (s) { return s.id === id; }); }
@@ -1093,13 +1221,14 @@ PAGE = r"""<!DOCTYPE html>
     var list = active(), cur = sel && spool(sel);
     if (cur && cur.retired) list = list.concat([cur]);
     return '<option value="">' + esc(blank) + '</option>' + list.map(function (s) {
-      return '<option value="' + s.id + '"' + (s.id === sel ? " selected" : "") + '>' + esc(s.name + ", " + g(s.remaining) + " left") + '</option>'; }).join("");
+      return '<option value="' + s.id + '"' + (s.id === sel ? " selected" : "") + '>' + esc(s.name + ", " + g0(s.remaining) + " left") + '</option>'; }).join("");
   }
   function share(left, full) { return Math.max(0, Math.min(1, left / (full || 1000))); }
   function low(s) { return s.remaining < 0 ? "Check weight" : s.remaining < S.low_g ? "Running low" : ""; }
   function pill(s) { return low(s) ? '<span class="low">' + low(s) + '</span>' : ""; }
   function slotOf(s) { var t = S.ams.find(function (t) { return t.spool === s.id; }); return t && t.slot; }
   function names(list) { return list.length > 1 ? list.slice(0, -1).join(", ") + " and " + list[list.length - 1] : list[0]; }
+  var REPORT = "https://github.com/cooper645/Bambu-P1S-filament-tracker/issues/new?template=problem.yml&version=%VERSION%";
   var CHEVRON = '<svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   function fold(key, cls, html, first) {      // a line that opens to show more; `first` is whether it starts open
     var open = key in unfolded ? unfolded[key] : !!first;
@@ -1109,8 +1238,8 @@ PAGE = r"""<!DOCTYPE html>
   function planText() {
     var need = {}, open = 0, total = 0, short = [];
     S.plan.forEach(function (l) { total += l.grams; if (l.spool) need[l.spool] = (need[l.spool] || 0) + l.grams; else open += 1; });
-    Object.keys(need).forEach(function (id) { var s = spool(id); if (s.remaining < need[id]) short.push(s.name + " by " + g(need[id] - s.remaining)); });
-    return {short: short, text: "Your last slice needs " + g(total) + (short.length ? "." : open ? ". You are asked which spool it uses once you print." : ", and " + (Object.keys(need).length > 1 ? "every spool has enough." : "there is enough."))};
+    Object.keys(need).forEach(function (id) { var s = spool(id); if (s.remaining < need[id]) short.push(s.name + " by " + g0(need[id] - s.remaining)); });
+    return {short: short, text: "Your last slice needs " + g0(total) + (short.length ? "." : open ? ". You are asked which spool it uses once you print." : ", and " + (Object.keys(need).length > 1 ? "every spool has enough." : "there is enough."))};
   }
   function planHtml() {
     var open = isOpen("plan");
@@ -1118,14 +1247,27 @@ PAGE = r"""<!DOCTYPE html>
       var s = l.spool && spool(l.spool);
       return '<div class="line"><span class="num">' + g(l.grams) + '</span>' + dot(s ? s.color : l.color) + '<span>' + esc(s ? s.name : short(l.preset) || l.type) + '</span><span>' + (s ? "has " + g(s.remaining) : "no spool matches yet") + '</span></div>'; }).join("") : "");
   }
+  function noticeHtml() {
+    return (S.notice ? '<div class="note">' + esc(S.notice) + (S.replaced ? btn("undo-restore", "", "Undo the restore") : "") + '</div>' : "") + (saved ? '<div class="note ok" role="status">' + esc(saved) + '</div>' : "");
+  }
+  function isNew() { return !S.spools.length && !S.jobs.length; }
+  function guideHtml() {      // the first start: what is still missing, one step at a time
+    var at = S.ams.length ? 2 : S.log_low ? 0 : 1;
+    var steps = [["Let Orca share your AMS", "In Orca, open <b>Help > Troubleshoot Center</b> and set <b>Log level</b> to <b>info</b>."],
+      ["Connect your printer", "Open Orca's <b>Device</b> page, select your printer and wait until it is online. Then come back here."],
+      ["Track your spools", S.ams.length ? "Your filament is listed below. Type how many grams are left, or keep 1000 for a full spool. A guess is fine. Then press <b>" + (S.ams.filter(function (t) { return t.type; }).length > 1 ? "Track all" : "Track it") + "</b>." : "Your filament is listed here, ready to track."]];
+    return noticeHtml() + area("Three steps to start", "", '<ol class="steps">' + steps.map(function (s, i) {
+      return '<li class="' + (i < at ? "done" : i === at ? "now" : "") + '"' + (i === at ? ' aria-current="step"' : "") + '><i aria-hidden="true">' + (i < at ? "✓" : i + 1) + '</i><div><b>' + s[0] + '</b>' + (i < at ? "" : '<span class="muted step">' + s[1] + '</span>') + '</div></li>'; }).join("") + '</ol>' +
+      '<p class="muted foot">No AMS? Press <b>Add spool</b> instead. Moving from another computer? ' + btn("restore-file", "", "Restore a backup", "link") + '</p>');
+  }
   function statusHtml() {
     var s = S.status, plan = S.plan.length ? planText() : null, lows = active().filter(low).sort(function (a, b) { return !slotOf(a) - !slotOf(b) || a.remaining - b.remaining; });
     var html = s.ok ? '<div class="on" role="status"><i></i><b>' + esc(s.title) + '.</b> ' + esc(plan ? plan.text : s.text) + (plan ? " " + planHtml() : "") + '</div>' :
       '<div class="status" role="status"><b>' + esc(s.title) + '</b>' + esc(s.text) + '</div>';
-    if (S.notice) html += '<div class="note">' + esc(S.notice) + '</div>';
+    html += noticeHtml();
     if (plan && plan.short.length) html += '<div class="warn" role="status"><b>Not enough for your last slice</b><span>Short: ' + esc(names(plan.short)) + '</span></div>';
     if (lows.length) html += '<div class="warn"><b>' + (lows.length > 1 ? lows.length + " spools are running low" : "1 spool is running low") + '</b>' + lows.slice(0, 3).map(function (s) {
-      return '<span>' + dot(s.color) + esc(s.name + (slotOf(s) ? " in " + slotOf(s) : s.stock ? " in stock" : "") + ", " + g(s.remaining)) + '</span>'; }).join("") + (lows.length > 3 ? '<span>and ' + (lows.length - 3) + ' more</span>' : "") + '</div>';
+      return '<span>' + dot(s.color) + esc(s.name + (slotOf(s) ? " in " + slotOf(s) : s.stock ? " in stock" : "") + ", " + g0(s.remaining)) + '</span>'; }).join("") + (lows.length > 3 ? '<span>and ' + (lows.length - 3) + ' more</span>' : "") + '</div>';
     return html;
   }
   function ring(color, part) {      // the reel seen from the side, like the icon
@@ -1140,8 +1282,8 @@ PAGE = r"""<!DOCTYPE html>
   }
   function weigh(id, label) { return '<label>' + label + ' <input id="' + esc(id) + '" inputmode="decimal" value="1000"> g</label>'; }
   function amsHtml() {
-    if (!S.ams.length) return '<div class="note">' + esc(S.ams_why) + ' ' + btn("refresh", "", "Check again", "link") + '</div>' + (S.untracked.length ? '<h2>In your open project, not tracked yet</h2>' + S.untracked.map(function (p) {
-        return '<div class="ask">' + dot(p.color) + '<div class="grow name">' + esc(short(p.preset)) + '</div>' + weigh("u-" + p.slot, "Left now") + btn("track", p.slot, "Track it", "main") + '</div>'; }).join("") : "");
+    if (!S.ams.length) return '<div class="note">' + esc(S.ams_why) + ' ' + btn("refresh", "", "Check again", "link") + '</div>' + (S.untracked.length ? area("In your open project, not tracked yet", "", S.untracked.map(function (p) {
+        return '<div class="ask">' + dot(p.color) + '<div class="grow name">' + esc(short(p.preset)) + '</div>' + weigh("u-" + p.slot, "Left now") + btn("track", p.slot, "Track it", "main") + '</div>'; }).join("")) : "");
     var open = S.ams.filter(function (t) { return t.type && !t.spool; });
     // Orca names the slots A1 to A4 in the first AMS, B1 to B4 in the second, and HT-A for an AMS HT, which holds one spool.
     var units = {}, single = [];
@@ -1151,8 +1293,8 @@ PAGE = r"""<!DOCTYPE html>
     });
     var keys = Object.keys(units).sort(), big = keys.length === 1, small = big ? [] : keys.map(function (k) { return panel("AMS " + (k.charCodeAt(0) - 64), units[k]); });
     if (single.length) small.push(panel(single.every(function (t) { return t.slot.indexOf("External") === 0; }) ? "External spool" : "One-spool holders", single, " single" + (single.length > 4 ? " many" : "")));
-    return '<div class="bar head"><h2 class="grow">In your AMS</h2>' + (open.length > 1 ? btn("track-all", "", "Track all " + open.length, "main") : "") + '</div>' +
-      (big ? '<div class="ams big">' + units[keys[0]].map(function (t) { return bay(t, true); }).join("") + '</div>' : "") + (small.length ? '<div class="units"' + (big ? ' style="margin-top:12px"' : "") + '>' + small.join("") + '</div>' : "");
+    return area(keys.length ? "In your AMS" : "On your printer", open.length > 1 ? btn("track-all", "", "Track all " + open.length, "main") : "",
+      (big ? '<div class="ams big">' + units[keys[0]].map(function (t) { return bay(t, true); }).join("") + '</div>' : "") + (small.length ? '<div class="units">' + small.join("") + '</div>' : ""));
   }
   function panel(title, trays, cls) {
     return '<section class="unit' + (cls || "") + '"><h3>' + esc(title) + '</h3><div class="ams">' + trays.map(function (t) { return bay(t, false); }).join("") + '</div></section>';
@@ -1161,10 +1303,10 @@ PAGE = r"""<!DOCTYPE html>
     var s = t.spool && spool(t.spool), at = '<div class="at">' + esc(t.slot) + '</div>';
     if (!t.type) return '<div class="bay">' + at + ring(null, null) + '<div class="name muted">Empty</div>' + (big ? '<div class="sub muted">or its filament is not set on the Device page</div>' : "") + '</div>';
     if (!s) return '<div class="bay">' + at + ring(t.color, null) + '<div class="name">' + esc(t.name) + '</div>' + (big ? weigh("a-" + t.slot, "Left") : "") + '<div class="acts">' + btn(big ? "track-ams" : "swap", t.slot, "Track it", big && S.ams.filter(function (x) { return x.type && !x.spool; }).length > 1 ? "quiet" : "main") + (t.stock.length ? btn("stock", t.slot, big ? "It was in stock" : "In stock", "link") : "") + '</div></div>';
-    return '<div class="bay">' + at + ring(s.color, share(s.remaining, s.full_g)) + '<div class="name">' + esc(s.name) + '</div><div class="weight">' + g(s.remaining) + '</div><div class="sub">' + pill(s) + '</div><div class="acts">' + (big ? btn("swap", t.slot, "New spool") : "") + btn("edit", s.id, "Edit", "link").replace("<button", '<button aria-label="Edit ' + esc(s.name) + ' in ' + esc(t.slot) + '"') + '</div></div>';
+    return '<div class="bay">' + at + ring(s.color, share(s.remaining, s.full_g)) + '<div class="name">' + esc(s.name) + '</div><div class="weight">' + g0(s.remaining) + '</div><div class="sub">' + pill(s) + '</div><div class="acts">' + btn("edit", s.id, "Edit").replace("<button", '<button aria-label="Edit ' + esc(s.name) + ' in ' + esc(t.slot) + '"') + '</div></div>';
   }
   function askHtml() {
-    return S.waiting.map(function (w) {
+    return S.waiting.length && area("Which spool was this?", "", S.waiting.map(function (w) {
       var at = '" data-id="' + w.job + '" data-line="' + w.line + '">';
       var s = w.suggest && spool(w.suggest), used = 'Used ' + g(w.grams) + ' in ' + (w.prints > 1 ? w.prints + " prints" : esc(w.name));
       var name = esc(short(w.preset) || w.type || "Unknown filament"), ignore = '<button class="link" data-act="ignore' + at + 'Ignore</button></div>';
@@ -1173,14 +1315,14 @@ PAGE = r"""<!DOCTYPE html>
       return '<div class="ask">' + dot(w.color) + '<div class="grow"><div class="name">' + name + ' has no spool yet</div><div class="sub muted">' + used + '</div></div>' +
         weigh("w-" + w.job + "-" + w.line, "Spool had") + '<button data-act="track-line' + at + 'Track it</button>' +
         (active().length ? '<button class="quiet" data-act="move' + at + 'Pick a spool</button>' : '') + ignore;
-    }).join("");
+    }).join("")) || "";
   }
   function gauge(color, part) { return '<span class="gauge" aria-hidden="true"><i style="width:' + part * 100 + '%;background:' + esc(color || "#888888") + '"></i></span><span class="muted right num">' + Math.round(part * 100) + '%</span>'; }
   function spoolRow(s, name) {
     var note = !s.preset && !s.type ? '<div class="sub muted">No filament preset set, so prints can\'t find it</div>' : "";
     var use = !s.twin ? "" : s.current ? ' <span class="sub muted">Used next</span>' : " " + btn("use", s.id, "Use this one", "link");
     return '<div class="row' + (name ? " kid" : "") + '"><span></span>' + dot(s.color) + '<div><span class="name">' + esc(name || s.name) + '</span>' + pill(s) + use + note + '</div>' + gauge(s.color, share(s.remaining, s.full_g)) +
-      '<span class="num">' + g(s.remaining) + '</span><span>' + (s.remaining <= 0 ? btn("retire", s.id, "Finished") : btn("edit", s.id, "Edit")) + '</span></div>';
+      '<span class="num">' + g0(s.remaining) + '</span><span>' + (s.remaining <= 0 ? btn("retire", s.id, "Finished") : btn("edit", s.id, "Edit")) + '</span></div>';
   }
   function spoolsHtml() {
     var list = active(), groups = {}; if (S.ams.length) list = list.filter(function (s) { return s.stock; });
@@ -1188,12 +1330,12 @@ PAGE = r"""<!DOCTYPE html>
     list.forEach(function (s) { (groups[s.group] = groups[s.group] || []).push(s); });
     function sum(of, key) { return of.reduce(function (t, s) { return t + (key ? s[key] || 1000 : Math.max(0, s.remaining)); }, 0); }
     list = Object.keys(groups).map(function (k) { return groups[k]; }).sort(function (a, b) { return !a.some(low) - !b.some(low); });
-    return '<h2>' + (S.ams.length ? "In stock" : "Spools") + '</h2>' + list.map(function (of) {
+    return area(S.ams.length ? "In stock" : "Spools", '<span class="muted num">' + g0(sum([].concat.apply([], list))) + ' in all</span>', list.map(function (of) {
       if (of.length === 1) return spoolRow(of[0]);
       var s = of[0], key = "g-" + s.group, same = of.every(function (x) { return x.name === s.name; }), bad = of.find(low);
-      return fold(key, "row", dot(s.color) + '<span><span class="name">' + esc(s.name) + '</span> <span class="sub muted">' + of.length + ' spools</span>' + (bad ? pill(bad) : "") + '</span>' + gauge(s.color, share(sum(of), sum(of, "full_g"))) + '<span class="num">' + g(sum(of)) + '</span><span></span>') +
+      return fold(key, "row", dot(s.color) + '<span><span class="name">' + esc(s.name) + '</span> <span class="sub muted">' + of.length + ' spools</span>' + (bad ? pill(bad) : "") + '</span>' + gauge(s.color, share(sum(of), sum(of, "full_g"))) + '<span class="num">' + g0(sum(of)) + '</span><span></span>') +
         (isOpen(key) ? of.map(function (x, i) { return spoolRow(x, same ? "Spool " + (i + 1) : x.name); }).join("") : "");
-    }).join("");
+    }).join(""));
   }
   function when(at) {
     var d = new Date(at * 1000), now = new Date(), days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 864e5);
@@ -1204,7 +1346,7 @@ PAGE = r"""<!DOCTYPE html>
     var state = !j.lines.length ? "Orca gave no weight" : j.outcome === "stored" && !part ? "Saved to the printer, not deducted" : j.outcome === "cancelled" && !part ? "Cancelled, not deducted" :
       ask ? "Failed. Where did it stop?" : !part ? "Undone" : j.stop ? "Stopped at " + (j.stop.at ? "layer " + j.stop.at + " of " + j.stop.of : j.stop.percent + "%") : part < 100 ? part + "% deducted" : "";
     var total = j.lines.reduce(function (t, l) { return t + l.used; }, 0), head = fold(key, "job", '<span><span class="name">' + esc(j.name) + '</span>' + (state ? '<span class="' + (ask ? "flag" : "muted") + '">' + state + '</span>' : "") + '</span><span class="dots">' +
-      j.lines.map(function (l) { return dot(l.color); }).join("") + '</span><span class="num">' + g(total) + '</span><span class="when">' + esc(when(j.at)) + '</span>', ask);
+      j.lines.map(function (l) { return dot(l.color); }).join("") + '</span><span class="num">' + g0(total) + '</span><span class="when">' + esc(when(j.at)) + '</span>', ask);
     if (!isOpen(key, ask)) return head;
     var mine = j.lines.filter(function (l) { return l.spool; }), open = mine.filter(function (l) { return !l.settled; });
     var sum = open.reduce(function (t, l) { return t + (part ? l.used : l.grams); }, 0), many = new Set(open.map(function (l) { return l.spool; })).size > 1 ? "spools" : "spool";
@@ -1222,23 +1364,23 @@ PAGE = r"""<!DOCTYPE html>
   function moreHtml() {
     var old = S.spools.filter(function (s) { return s.retired; });
     function set(title, text, control) { return '<div class="set"><div><b>' + title + '</b><div class="sub muted">' + text + '</div></div>' + control + '</div>'; }
-    return '<details id="more"' + (more ? " open" : "") + '><summary>Settings and tools</summary>' +
+    return '<details id="more" class="area"' + (more ? " open" : "") + '><summary>' + CHEVRON + '<h2>Settings and tools</h2></summary>' +
       set("Appearance", "System matches OrcaSlicer" + (/Mac/.test(navigator.platform) ? ", which follows your Mac." : "."), '<div class="seg" role="group" aria-label="Appearance">' + ["system", "light", "dark"].map(function (t) {
         return '<button id="t-' + t + '" class="' + (S.theme === t ? "main" : "quiet") + '" data-act="theme" data-id="' + t + '" aria-pressed="' + (S.theme === t) + '">' + t.charAt(0).toUpperCase() + t.slice(1) + '</button>'; }).join("") + '</div>') +
       set("Running low", "Mark a spool when it has less than this left.", '<label><input id="low" type="number" min="0" aria-label="Running low, in grams" value="' + S.low_g + '"> g</label>') +
       set("Log use by hand", "For prints started on the printer itself.", btn("log", "", "Log use")) +
+      set("Backup", "Copies your spools and prints to your Downloads folder. Orca asks you first.", '<span class="bar">' + btn("backup", "", "Save a backup") + btn("restore-file", "", "Restore") + '</span>') +
       set("Filament Inventory", "Bring in spools from its export file.", btn("import", "", "Import")) +
       (old.length ? set("Finished spools", old.length > 1 ? old.length + " spools you marked as finished." : "1 spool you marked as finished.", btn("fold", "old", isOpen("old") ? "Hide" : "Show").replace("<button", '<button id="x-old" aria-expanded="' + isOpen("old") + '"')) +
         (isOpen("old") ? old.map(function (s) { return '<div class="line">' + dot(s.color) + '<span class="grow">' + esc(s.name) + '</span>' + btn("restore", s.id, "Bring back") + '</div>'; }).join("") : "") : "") +
-      '<p class="sub muted">Saved on this computer only: ' + esc(S.path) + '</p></details>';
+      '<p class="sub muted foot">Saved on this computer only: ' + esc(S.path) + '</p></details>';
   }
   function render() {
     if (!S) return;
     document.documentElement.dataset.theme = S.theme;
     var y = window.scrollY, at = document.activeElement, jobs = all ? S.jobs : S.jobs.slice(0, 5), typed = {};
     document.querySelectorAll(".ask input, .bay input").forEach(function (e) { typed[e.id] = e.value; });
-    $("app").innerHTML = statusHtml() + askHtml() + amsHtml() + spoolsHtml() + (S.jobs.length ? '<h2>Prints</h2>' + jobs.map(jobHtml).join("") +
-      (S.jobs.length > 5 ? '<p>' + btn("all", "", all ? "Show fewer" : "Show all " + S.jobs.length + " prints", "link") + '</p>' : "") : "") + moreHtml();
+    $("app").innerHTML = (isNew() ? guideHtml() : statusHtml()) + askHtml() + (isNew() && !S.ams.length ? "" : amsHtml()) + spoolsHtml() + (S.jobs.length ? area("Prints", S.jobs.length > 5 ? btn("all", "", all ? "Show fewer" : "Show all " + S.jobs.length, "link") : "", jobs.map(jobHtml).join("")) : "") + moreHtml();
     $("more").addEventListener("toggle", function () { more = this.open; });
     Object.keys(typed).forEach(function (k) { if ($(k)) $(k).value = typed[k]; });
     if (at && at.id && $(at.id) && $(at.id) !== at) { $(at.id).focus(); if (at.type === "text") $(at.id).setSelectionRange(at.selectionStart, at.selectionEnd); }
@@ -1263,7 +1405,7 @@ PAGE = r"""<!DOCTYPE html>
   }
   function spoolSheet(s, slot) {
     var isNew = !s, from = isNew ? sources() : [], pick = from.length, src = from.find(function (p) { return p.slot === slot; }) || from[0]; s = s || {name: "", preset: "", color: "", full_g: 1000, tare_g: 0};
-    open(isNew ? "Add spool" : s.name, (pick ? '<label for="f-from">Filament</label><select id="f-from">' + from.map(function (p, i) {
+    open(isNew ? (slot ? "New spool in " + slot : "Add spool") : s.name, (!isNew && slotOf(s) ? '<div class="swap"><span class="grow">Put a new spool in ' + esc(slotOf(s)) + '?</span><button type="button" class="quiet" data-act="swap" data-id="' + esc(slotOf(s)) + '">New spool</button></div>' : "") + (pick ? '<label for="f-from">Filament</label><select id="f-from">' + from.map(function (p, i) {
         return '<option value="' + i + '"' + (p === src ? " selected" : "") + '>' + esc(p.label) + '</option>'; }).join("") + '<option value="">Another filament</option></select>' : '') +
       (isNew ? '<label for="f-left">Filament left now (g)</label><input id="f-left" inputmode="decimal" value="1000">' :
         '<label for="f-left">Filament left (g)</label><input id="f-left" inputmode="decimal" value="' + s.remaining + '">' + (s.tare_g ? '<label for="f-gross">Or weight on the scale, spool included (g)</label><input id="f-gross" inputmode="decimal">' : '')) +
@@ -1272,7 +1414,7 @@ PAGE = r"""<!DOCTYPE html>
       '<label for="f-color">Colour, as in Orca</label><input type="color" id="f-color"' + (s.color ? "" : " data-unset") + ' value="' + esc((s.color || "#808080").toLowerCase()) + '">' + (s.color ? "" : ' <span id="f-nocolor" class="sub muted">Taken from the first print</span>') +
       '<label for="f-full">Filament when full (g)</label><input id="f-full" inputmode="decimal" value="' + s.full_g + '">' +
       '<label for="f-tare">Empty spool weight (g), only for weighing on a scale</label><input id="f-tare" inputmode="decimal" value="' + (s.tare_g || "") + '"></details>' +
-      (isNew ? '' : '<p>' + (slotOf(s) ? '<button type="button" class="link" data-act="swap" data-id="' + esc(slotOf(s)) + '">New spool in ' + esc(slotOf(s)) + '</button> ' : "") + '<button type="button" class="link" data-act="retire" data-id="' + s.id + '">Spool is finished</button> <button type="button" class="link" data-act="delete" data-id="' + s.id + '">Delete</button></p>'),
+      (isNew ? '' : '<p><button type="button" class="link" data-act="retire" data-id="' + s.id + '">Spool is finished</button> <button type="button" class="link" data-act="delete" data-id="' + s.id + '">Delete</button></p>'),
       isNew ? "Add spool" : "Save", function () {
         var left = val("f-left"), gross = val("f-gross");
         if (gross) { left = parseFloat(gross.replace(",", ".")) - s.tare_g; if (!(left >= 0)) return fail("That is less than the empty spool."); }
@@ -1297,18 +1439,31 @@ PAGE = r"""<!DOCTYPE html>
       '<p class="sub muted">It keeps its weight and takes the colour set on the printer.</p>', "Use this spool", function () { send({do: "from_stock", id: val("k-spool"), slot: slot}); });
   }
   function copy(text) {      // the clipboard API is not available in every web view Orca uses
-    var e = document.createElement("textarea"); e.value = text; document.body.appendChild(e); e.select(); document.execCommand("copy"); e.remove();
+    var e = document.createElement("textarea"); e.value = text; document.body.appendChild(e); e.select(); var done = document.execCommand("copy"); e.remove(); return done;
+  }
+  var footTimer;
+  function footCopy(address, what) {      // Orca would open a link inside this tab, with no way back
+    clearTimeout(footTimer);
+    $("foot").innerHTML = copy(address) ? what + " address copied. Paste it into your browser." : 'Open this in your browser: <span class="pickable">' + esc(address.slice(8).split("?")[0]) + '</span>';
+    footTimer = setTimeout(function () { $("foot").textContent = "Spool Ledger %VERSION%"; }, 12000);
   }
   function helpSheet() {
     open("How it works", '<p>Spool Ledger keeps count of the filament on each spool. When you send a print, it takes the weight Orca worked out, purge included, off the spools you used.</p>' +
       '<h3>Start</h3><ol><li>Open the Device page once, so Orca connects to your printer. Then come back here.</li><li>Your loaded filament is listed. If a spool is not full, type how many grams are left. A guess is fine.</li><li>Press <b>Track it</b>, or <b>Track all</b>. Now just print.</li></ol>' +
       '<h3>When you change a spool</h3><ul><li><b>Another filament or colour:</b> load it and set it on the Device page. It shows up here with Track it. The old spool moves to In stock and keeps its weight.</li>' +
-      '<li><b>A new spool of the same filament:</b> press <b>New spool</b> under its slot. With more than one AMS, press <b>Edit</b> first.</li><li><b>Back to an older one of the same filament:</b> open its line in the list and press <b>Use this one</b>.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
+      '<li><b>A new spool of the same filament:</b> press <b>Edit</b> under its slot, then <b>New spool</b>.</li><li><b>Back to an older one of the same filament:</b> open its line in the list and press <b>Use this one</b>.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
       '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> open it under Prints and press <b>Undo</b>.</li><li><b>It failed or you stopped it:</b> nothing to do. Each colour is charged only what it had used by the layer it stopped on. If the printer did not report the layer, you are asked for it.</li><li><b>That layer is wrong:</b> press <b>Change where it stopped</b>.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
       '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered.</li>' +
-      '<li>Prints started on the printer itself are not seen. Add them under Settings and tools, <b>Log use</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>Everything stays on this computer.</li></ul>' +
-      '<p class="sub muted">Spool Ledger is free. To support it: <span style="user-select:all;-webkit-user-select:all">buymeacoffee.com/cooper645</span> ' + btn("copy", "", "Copy address", "link").replace("<button", '<button type="button"') + '</p>', "Close", close);
+      '<li>Prints started on the printer itself are not seen. Add them under Settings and tools, <b>Log use</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>Everything stays on this computer. <b>Save a backup</b> under Settings and tools makes a copy.</li></ul>' +
+      '<h3>Report a problem</h3><p>Tell us on GitHub, with a free account. Copy the address and open it in your browser. It holds the plugin\'s version, and nothing about your spools or prints.<br><span class="pickable">' + REPORT.slice(8).split("?")[0] + '</span> ' + btn("copy", REPORT, "Copy address", "link").replace("<button", '<button type="button"') + '</p>' +
+      '<p class="sub muted">Spool Ledger is free. To support it: <span class="pickable">buymeacoffee.com/cooper645</span> ' + btn("copy", "https://buymeacoffee.com/cooper645", "Copy address", "link").replace("<button", '<button type="button"') + '</p>', "Close", close);
     $("modal").querySelector("[data-act=close]").remove(); $("modal").querySelector(".sheet").classList.add("wide");
+  }
+  function restoreSheet() {
+    open("Restore a backup", '<label for="b-file">Choose your backup file</label><input id="b-file" type="file" accept=".json,application/json"><label for="b-text">Or paste its contents</label><textarea id="b-text" rows="5"></textarea>', "Continue", function () { send({do: "restore_preview", text: val("b-text")}); });
+  }
+  function confirmSheet(m) {
+    open("Restore this backup?", '<p>Saved: ' + esc(when(m.saved_at)) + ', with <b>' + esc(m.holds) + '</b>.</p>' + (m.now ? '<p>It <b>replaces</b> what is here now, ' + esc(m.now) + '. You can undo this until you close Orca.</p>' : ""), m.now ? "Replace with the backup" : "Restore", function () { send({do: "restore", text: m.text}); });
   }
   function logSheet() {
     if (!active().length) return fail("Add a spool first.");
@@ -1335,9 +1490,9 @@ PAGE = r"""<!DOCTYPE html>
   function fail(text) { var e = $("sheet-error"); if (sheet && e) e.textContent = text; else $("error").innerHTML = text ? '<p class="flag">' + esc(text) + '</p>' : ""; }
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-act]"); if (!b || !S) return;
-    var id = b.dataset.id, a = b.dataset.act, p; if (!sheet) fail("");
-    if (a === "copy") { copy("https://buymeacoffee.com/cooper645"); b.textContent = "Copied"; } else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
-    else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "import") importSheet();
+    var id = b.dataset.id, a = b.dataset.act, p; if (!sheet) { fail(""); saved = ""; }
+    if (a === "report") footCopy(REPORT, "Report"); else if (a === "coffee") footCopy("https://buymeacoffee.com/cooper645", "Coffee page"); else if (a === "copy") { copy(id); b.textContent = "Copied"; } else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
+    else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "import") importSheet(); else if (a === "restore-file") restoreSheet(); else if (a === "backup") { saved = ""; send({do: "backup"}); } else if (a === "undo-restore") send({do: "undo_restore"});
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? t.type && !t.spool : t.slot === id; }).map(function (t) {
       return {name: t.name, type: t.type, color: t.color, remaining: val("a-" + t.slot)}; })});
@@ -1357,7 +1512,7 @@ PAGE = r"""<!DOCTYPE html>
     var t = ev.target;
     if (t.id === "f-color") colorSet(); else if (t.id === "m-spool") $("m-new").hidden = t.value !== "new"; else if (t.id === "low") send({do: "low", grams: t.value});
     else if (t.id === "f-from") { if (t.value) fill(sources()[+t.value]); else { $("f-preset").value = ""; $("f-name").value = ""; $("f-type").value = ""; $("modal").querySelector("details").open = true; $("f-preset").focus(); } }
-    else if (t.id === "i-file" && t.files[0]) { var r = new FileReader(); r.onload = function () { $("i-text").value = r.result; send({do: "import_preview", text: r.result}); }; r.onerror = function () { fail("That file could not be read. Paste its contents instead."); }; r.readAsText(t.files[0]); }
+    else if ((t.id === "i-file" || t.id === "b-file") && t.files[0]) { var r = new FileReader(), kind = t.id.charAt(0); r.onload = function () { $(kind + "-text").value = r.result; send({do: kind === "i" ? "import_preview" : "restore_preview", text: r.result}); }; r.onerror = function () { fail("That file could not be read. Paste its contents instead."); }; r.readAsText(t.files[0]); }
   });
   // Filaments may have changed in Orca while this tab was hidden.
   function refresh() { if (!document.hidden && S && !sheet) send({do: "refresh"}); }
@@ -1366,7 +1521,8 @@ PAGE = r"""<!DOCTYPE html>
   setInterval(function () { if (!document.hidden && S && !sheet) send({do: "poll"}); }, 4000);
   orca.onMessage(function (m) {
     if (m.type === "state") { S = m; if (m.done) { close(); fail(""); } render(); }
-    else if (m.type === "preview") previewSheet(m.rows);
+    else if (m.type === "preview") previewSheet(m.rows); else if (m.type === "backup") confirmSheet(m);
+    else if (m.type === "saved") { saved = m.text; fail(""); render(); window.scrollTo(0, 0); }
     else if (m.type === "error") { if (!S) $("app").innerHTML = ""; fail(m.text); }
   });
   send({do: "ready"});
@@ -1378,8 +1534,11 @@ PAGE = r"""<!DOCTYPE html>
 # The plugin
 # ---------------------------------------------------------------------------------------------------
 
-# The tab's icon: two spools at an angle. Orca draws it 20 pixels high on a bar that is dark in both themes,
+# The coffee cup in the footer, and the tab's icon: two spools at an angle. Orca draws it 20 pixels high on a bar that is dark in both themes,
 # or green when the tab is open.
+CUP = '<svg class="cup" viewBox="0 0 18 18" aria-hidden="true"><path d="M3 7.5h9.5v4.8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z" fill="#f2a93b"/>' \
+      '<path d="M3 7.5h9.5v4.8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3zM12.5 8.8h1a2 2 0 0 1 0 4.1h-1.1M6 5.2c-.9-1 .9-1.7 0-2.8M9.5 5.2c-.9-1 .9-1.7 0-2.8" ' \
+      'fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="28" height="20" viewBox="0 0 28 20">
 <ellipse cx="23.2" cy="10" rx="3.4" ry="7.6" fill="#D5D8DA"/>
 <path d="M16.6,4.1H22.7A2.7,5.9,0,0,1,22.7,15.9H16.6Z" fill="#4DB5FF"/>
@@ -1427,7 +1586,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             theme = self.ledger.data["theme"]      # set from the start, so the other theme never flashes up
         except (OSError, UserError):               # the page asks again and shows why
             theme = "system"
-        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1)
+        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1).replace("%ICON%", ICON.strip()).replace("%CUP%", CUP).replace("%VERSION%", VERSION)
 
     @property
     def ledger(self):
@@ -1455,7 +1614,21 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
                 row["exists"] = known["spool"] is not None
             self.post_message({"type": "preview", "rows": rows})
             return
-        if action == "add_spool":
+        if action == "restore_preview":
+            data, saved_at = read_backup(msg.get("text") or "")
+            self.post_message({"type": "backup", "text": msg["text"], "holds": contents(data), "saved_at": saved_at,
+                               "now": contents(ledger.data) if ledger.data["spools"] or ledger.data["jobs"] else ""})
+            return
+        if action == "backup":
+            self.post_message({"type": "saved", "text": self._save_backup()})
+            return
+        if action in ("restore", "undo_restore"):
+            if action == "restore":
+                ledger.restore(msg.get("text") or "")
+            else:
+                ledger.undo_restore()
+            self._seen = ""
+        elif action == "add_spool":
             ledger.add_spools(msg.get("spools") or [])
         elif action == "edit_spool":
             ledger.edit_spool(item, msg["values"])
@@ -1494,6 +1667,21 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             return
         self._push(done=action not in ("ready", "refresh", "poll"))
 
+    def _save_backup(self):
+        """Orca asks the user before a plugin may write outside its own folder, so this is one plain write."""
+        home = os.path.expanduser("~")
+        folder = os.path.join(home, "Downloads")
+        where = "Downloads" if os.path.isdir(folder) else "home"
+        name = f"Spool Ledger backup {datetime.now():%Y-%m-%d %H.%M.%S}.json"
+        text = self.ledger.backup()
+        try:
+            with open(os.path.join(folder if where == "Downloads" else home, name), "x", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError:
+            raise UserError(f"The backup was not saved, because Orca or your computer did not allow writing to your {where} "
+                            "folder. Try again and allow it when asked.") from None
+        return f"Backup saved in your {where} folder as \"{name}\"."
+
     def _look(self):
         """Read the open project and the AMS. UI thread only: the preset API is not safe elsewhere."""
         self._project = self._read_project()
@@ -1512,7 +1700,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             state = {"type": "state", "done": done, **ledger.view(), "plan": ledger.matched(self._plan)}
             state["project"], state["presets"] = self._project
             state["ams"] = self._trays()
-            state["ams_why"] = self._ams[1]
+            state["ams_why"], state["log_low"] = self._ams[1], self._ams[1] == LOG_TOO_LOW
             loaded = {tray["spool"]: tray["slot"] for tray in state["ams"] if tray["spool"]}
             for spool in state["spools"]:      # None: the AMS is not known, so neither is what is on the shelf
                 spool["stock"] = spool["id"] not in loaded if state["ams"] and not spool["retired"] else None
@@ -1545,8 +1733,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         if not any(not s["retired"] for s in state["spools"]):
             return say(False, "Not tracking yet", "Track a filament below to start." if state["ams"] or state["untracked"]
                        else "Add your first spool to start.")
-        return say(True, "Tracking is on", self._seen or "Slice something to check it, or just print. "
-                   "The weight comes off when you send a print.")
+        return say(True, "Tracking is on", self._seen or "The weight comes off when you send a print.")
 
     @staticmethod
     def _read_project():
@@ -1601,7 +1788,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         self._plan = usage or []
         if usage:
             self._problem = ""
-            self._seen = f"Read your last slice: {show(sum(line['grams'] for line in usage))}. " \
+            self._seen = f"Last slice needs {show_whole(sum(line['grams'] for line in usage))}. " \
                          "It comes off when you send the print."
         for spool, needed, left in self.ledger.shortages(self._plan):
             self._notify("WarningNotificationLevel",
@@ -1653,7 +1840,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             self._notify("WarningNotificationLevel", f"Spool Ledger: {self._problem}")
             return
         self._problem = ""
-        self._seen = f"Read your last print, \"{job['name']}\": {show(sum(line['grams'] for line in job['lines']))}."
+        self._seen = f"Last print used {show_whole(sum(line['grams'] for line in job['lines']))}."
         with ledger.lock:
             parts, open_lines, below, asks = [], 0, [], []
             loaded = {tray["spool"] for tray in self._trays() if tray["spool"]}

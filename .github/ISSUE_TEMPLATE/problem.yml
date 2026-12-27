@@ -1,0 +1,22 @@
+name: Report a problem
+description: Something in Spool Ledger doesn't work or looks wrong
+body:
+  - type: markdown
+    attributes:
+      value: This page is public. Please don't attach Orca's log files or a Spool Ledger backup, because they can hold details about your printer and prints.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What went wrong?
+      description: What did you do, what did you expect, and what happened? The words at the top of the Spools tab help too.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Spool Ledger version
+  - type: input
+    id: setup
+    attributes:
+      label: Your OrcaSlicer version, computer and printer
+      placeholder: OrcaSlicer 2.5.5, Windows 11, Bambu Lab A1 with AMS lite
