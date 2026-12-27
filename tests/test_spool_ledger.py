@@ -24,8 +24,10 @@ class Case(unittest.TestCase):
         old = os.environ.get("TMPDIR")
         os.environ["TMPDIR"] = str(self.root)
         self.addCleanup(lambda: os.environ.__setitem__("TMPDIR", old) if old else os.environ.pop("TMPDIR"))
-        self.storage = self.root / "orca_plugins/plugin_data/spool_ledger_any"
+        self.storage = self.root / "OrcaSlicer/orca_plugins/plugin_data/spool_ledger_any"
         self.storage.mkdir(parents=True)
+        self.log = self.root / f"OrcaSlicer/log/debug_Sun_Dec_27_16_00_00_{os.getpid()}.log.0"
+        self.log.parent.mkdir()
         self.meta = self.root / f"orcaslicer_{os.getuid()}/orcaslicer_model/Sun_Dec_27/16_00_00#1#2/Metadata"
         self.meta.mkdir(parents=True)
         self.host = Host(self.storage)
@@ -63,11 +65,20 @@ class Case(unittest.TestCase):
         self.host.event("GCodeExportFinished", msg=str(path))
         self.host.event("SlicingJobComplete")
 
-    def add(self, name, color=BLACK, preset=SUNLU, left=1000, slot=""):
-        state = self.host.page(do="add_spool", values={"name": name, "color": color, "preset": preset,
-                                                       "remaining": left, "slot": slot, "full_g": 1000})
+    def add(self, name, color=BLACK, preset=SUNLU, left=1000, **more):
+        state = self.host.page(do="add_spool", spools=[
+            {"name": name, "color": color, "preset": preset, "remaining": left, "full_g": 1000, **more}])
         self.assertEqual(state["type"], "state", state)
         return state["spools"][-1]["id"]
+
+    # Orca's log, as Plater.cpp writes it each time the printer reports
+    def report_ams(self, *trays, noise=0):
+        stamp = "[info]\t2026-12-27 16:00:00.000000[Thread 0x1]:"
+        with self.log.open("a") as log:
+            for slot, kind, color in trays:
+                log.write(f"{stamp}build_filament_ams_list: name {slot} setting_id OFG99 type {kind} color {color}\n")
+                log.write(f"{stamp}another thread got a word in\n")
+            log.write(f"{stamp}load_ams_list: {len(trays)} items\n" + f"{stamp}filler\n" * noise)
 
     def state(self):
         return self.host.page(do="ready")
@@ -106,14 +117,56 @@ class Printing(Case):
         self.send([(1, BLACK + "FF", 10)])
         self.assertEqual(self.left(black), 990)
 
-    def test_twin_spools_loaded_one_wins_otherwise_ask(self):
+    def test_identical_spools_are_used_one_after_the_other(self):
+        one, two = self.add("Black 1", left=25), self.add("Black 2")
+        for _ in range(4):       # stays on the first until it is empty, then moves on without asking
+            self.send([(1, BLACK, 10)])
+        self.assertEqual((self.left(one), self.left(two)), (-5, 990))
+
+    def test_the_user_can_switch_between_identical_spools(self):
         one, two = self.add("Black 1"), self.add("Black 2")
         self.send([(1, BLACK, 10)])
-        self.assertIsNone(self.state()["jobs"][0]["lines"][0]["spool"])
-        self.assertIn("match no single spool", self.texts())
-        self.host.page(do="load_slot", slot="A2", id=two)
+        state = self.host.page(do="use", id=two)
+        self.assertEqual([(s["twin"], s["current"]) for s in state["spools"]], [(True, False), (True, True)])
         self.send([(1, BLACK, 10)])
-        self.assertEqual((self.left(one), self.left(two)), (1000, 990))
+        self.assertEqual((self.left(one), self.left(two)), (990, 990))
+        self.host.page(do="assign", id=self.state()["jobs"][0]["id"], line=0, spool=one)
+        self.send([(1, BLACK, 10)])
+        self.assertEqual((self.left(one), self.left(two)), (970, 1000))
+
+    def test_slightly_different_shade_matches_unless_it_could_be_two(self):
+        dark = self.add("Black", "#101010")
+        self.send([(1, BLACK, 10)])
+        self.assertEqual(self.left(dark), 990)
+        self.add("Charcoal", "#222222")
+        self.send([(1, "#191919", 10)])
+        self.assertEqual(self.left(dark), 990)
+        self.assertEqual(self.state()["waiting"][0]["grams"], 10)
+
+    def test_spool_without_a_colour_takes_it_from_the_first_print(self):
+        refill = self.add("Refill", "")
+        self.send([(1, BLACK, 10)])
+        self.assertEqual(self.left(refill), 990)
+        self.assertEqual(self.state()["spools"][0]["color"], BLACK)
+        self.send([(3, RED, 10)])
+        self.assertEqual(self.left(refill), 990)
+
+    def test_tracking_a_spool_after_printing_with_it(self):
+        self.send([(1, BLACK, 10)])
+        self.send([(1, BLACK, 15), (3, RED, 5)])
+        state = self.state()
+        self.assertFalse(state["status"]["ok"])
+        self.assertEqual([(w["grams"], w["prints"]) for w in state["waiting"]], [(25, 2), (5, 1)])
+        first = state["waiting"][0]
+        state = self.host.page(do="track_line", id=first["job"], line=first["line"], remaining="1000")
+        self.assertEqual([(s["name"], s["remaining"]) for s in state["spools"]], [("SUNLU PETG", 975)])
+        state = self.host.page(do="ignore", id=state["waiting"][0]["job"], line=state["waiting"][0]["line"])
+        self.assertEqual((state["waiting"], state["status"]["ok"]), ([], True))
+
+    def test_adding_a_spool_does_not_charge_it_for_earlier_prints(self):
+        self.send([(1, BLACK, 10)])
+        black = self.add("Black", left=600)
+        self.assertEqual(self.left(black), 600)
 
     def test_wrong_colour_is_never_guessed_but_is_remembered(self):
         red = self.add("Red", RED)
@@ -144,7 +197,8 @@ class Printing(Case):
         self.send([(1, BLACK, 10)])
         self.send(write=False)
         self.assertEqual(self.left(black), 990)
-        self.assertIn("could not read the weight", self.texts())
+        self.assertIn("gave no weight", self.texts())
+        self.assertEqual(self.state()["status"]["title"], "The last job was not tracked")
 
     def test_old_and_config_files_are_ignored(self):
         black = self.add("Black")
@@ -193,6 +247,14 @@ class Printing(Case):
 
 
 class Slicing(Case):
+    def test_slicing_alone_shows_that_tracking_works(self):
+        self.assertEqual(self.state()["status"]["title"], "Not tracking yet")
+        self.add("Black")
+        self.slice()
+        status = self.state()["status"]
+        self.assertTrue(status["ok"])
+        self.assertIn("13.75 g", status["text"])
+
     def test_warns_when_short(self):
         self.add("Black", left=10)
         self.slice()
@@ -205,29 +267,91 @@ class Slicing(Case):
         plan = self.state()["plan"]
         self.assertEqual([(p["grams"], p["spool"], p["preset"]) for p in plan], [(13.75, black, SUNLU)])
 
-    def test_choice_for_the_sliced_plate_is_used_when_sent(self):
-        one, two = self.add("Black 1", slot="A1"), self.add("Black 2", slot="A2")
-        self.slice()
-        self.host.page(do="plan", line=0, spool=two)
-        self.send([(1, BLACK, 13.75)])
-        self.assertEqual((self.left(one), self.left(two)), (1000, 986.25))
+class Ams(Case):
+    LOADED = [("Ext", "", "00000000"), ("A1", "PETG", "161616FF"), ("A2", "PLA", "FFFFFFFF"), ("A3", "", ""),
+              ("A4", "PETG", "F72323FF")]
+
+    def track_all(self):
+        return self.host.page(do="add_spool", spools=[
+            {"name": t["name"], "type": t["type"], "color": t["color"], "remaining": "1000"}
+            for t in self.state()["ams"] if t["type"] and not t["spool"]])
+
+    def test_loaded_filaments_are_offered_and_then_tracked(self):
+        self.report_ams(*self.LOADED)
+        state = self.state()
+        self.assertEqual([(t["slot"], t["name"]) for t in state["ams"] if t["type"]],
+                         [("A1", "Black PETG"), ("A2", "White PLA"), ("A4", "Red PETG")])
+        self.assertEqual((state["status"]["ok"], state["untracked"]), (False, []))
+        state = self.track_all()
+        self.assertEqual([bool(t["spool"]) for t in state["ams"]], [False, True, True, False, True])
+        self.assertTrue(state["status"]["ok"])
+        self.send([(1, BLACK, 10), (3, "#F02020", 5)])      # the project's red is a little off
+        spools = self.state()["spools"]
+        self.assertEqual([s["remaining"] for s in spools], [990, 1000, 995])
+        self.assertEqual([s["preset"] for s in spools], [SUNLU, "", SUNLU])
+        self.assertEqual([bool(t["spool"]) for t in self.state()["ams"]], [False, True, True, False, True])
+
+    def test_import_recognises_a_spool_added_from_the_ams(self):
+        self.report_ams(*self.LOADED)
+        self.track_all()
+        text = json.dumps({"materials": {SUNLU: {"remaining_g": 957}, "Other": 5}, "colors": {SUNLU: {"color": BLACK}}})
+        rows = self.host.page(do="import_preview", text=text)["rows"]
+        self.assertEqual([r["exists"] for r in rows], [True, False])
+
+    def test_newest_report_counts(self):
+        self.report_ams(*self.LOADED, noise=40000)          # more than the first look at the log covers
+        self.assertEqual(len(self.state()["ams"]), 5)
+        self.report_ams(("Ext", "", ""), ("A1", "TPU", "0000FFFF"))
+        self.assertEqual([t["name"] for t in self.state()["ams"]][1:], ["Blue TPU"])
+        self.report_ams()                                   # printer gone
+        self.assertEqual(self.state()["ams"], [])
+
+    def test_without_a_report_the_open_project_is_offered(self):
+        (self.log.parent / "debug_Sun_Dec_27_15_00_00_1.log.0").write_text(
+            "build_filament_ams_list: name A1 setting_id x type PLA color FFFFFFFF\nload_ams_list: 1 items\n")
+        state = self.state()                                # that log is another run's
+        self.assertEqual((state["ams"], [p["preset"] for p in state["untracked"]]), ([], [SUNLU, GENERIC]))
+        self.add("Black")
+        self.assertEqual([p["preset"] for p in self.state()["untracked"]], [GENERIC])
+
+    def test_missing_log_folder_is_harmless(self):
+        self.log.parent.rmdir()
+        self.assertEqual(self.state()["ams"], [])
+
+    def test_a_new_spool_in_a_slot_takes_over(self):
+        self.report_ams(*self.LOADED)
+        old = self.track_all()["spools"][0]["id"]
+        self.send([(1, BLACK, 10)])
+        new = self.add("Black PETG", preset="", type="PETG", in_use=True)
+        self.send([(1, BLACK, 10)])
+        self.assertEqual((self.left(old), self.left(new)), (990, 990))
 
 
 class Spools(Case):
     def test_new_weight_settles_earlier_prints(self):
         black = self.add("Black")
         self.send([(1, BLACK, 100)])
-        self.host.page(do="set_remaining", id=black, grams="870,5")
+        self.host.page(do="edit_spool", id=black,
+                       values={"name": "Black", "preset": SUNLU, "color": BLACK, "remaining": "870,5"})
         self.assertEqual(self.left(black), 870.5)
         job = self.state()["jobs"][0]
         self.assertTrue(job["lines"][0]["settled"])
         self.host.page(do="fraction", id=job["id"], value=0)
         self.assertEqual(self.left(black), 870.5)
 
-    def test_slot_holds_one_spool(self):
-        self.add("One", slot="A1")
-        self.add("Two", RED, slot="A1")
-        self.assertEqual([s["slot"] for s in self.state()["spools"]], ["", "A1"])
+    def test_editing_details_keeps_the_weight(self):
+        black = self.add("Black")
+        self.send([(1, BLACK, 100)])
+        self.host.page(do="edit_spool", id=black, values={"name": "Matte", "preset": SUNLU, "color": BLACK, "remaining": ""})
+        self.assertEqual(self.left(black), 900)
+
+    def test_spools_saved_by_the_first_version(self):
+        spool = {"id": "a", "name": "Black", "preset": SUNLU, "color": BLACK, "full_g": 1000, "tare_g": 0,
+                 "base_g": 800, "base_at": 1, "created_at": 1, "retired": False}
+        (self.storage / "spool_ledger.json").write_text(json.dumps({"schema": 1, "jobs": [], "spools": [
+            {**spool, "slot": ""}, {**spool, "id": "b", "slot": "A2"}]}))
+        self.send([(1, BLACK, 10)])
+        self.assertEqual((self.left("a"), self.left("b")), (800, 790))
 
     def test_retired_spool_is_not_matched_and_used_spool_is_not_deleted(self):
         old, new = self.add("Old"), self.add("New")
@@ -237,9 +361,9 @@ class Spools(Case):
         self.assertEqual(self.host.page(do="delete_spool", id=new)["type"], "error")
 
     def test_bad_input(self):
-        for values in ({"name": ""}, {"name": "x", "remaining": "abc"}, {"name": "x", "remaining": "nan"},
-                       {"name": "x", "slot": "B9"}):
-            self.assertEqual(self.host.page(do="add_spool", values=values)["type"], "error", values)
+        for values in ({"name": ""}, {"name": "x", "remaining": "abc"}, {"name": "x", "remaining": "nan"}):
+            self.assertEqual(self.host.page(do="add_spool", spools=[{"name": "ok"}, values])["type"], "error", values)
+        self.assertEqual(self.state()["spools"], [])
         black = self.add("Black")
         self.send([(1, BLACK, 10)])
         job = self.state()["jobs"][0]["id"]
@@ -258,7 +382,7 @@ class Spools(Case):
         preview = self.host.page(do="import_preview", text=text)
         self.assertEqual([(r["name"], r["color"], r["remaining"], r["exists"]) for r in preview["rows"]],
                          [("SUNLU PETG", BLACK, 957, False), ("My refill", "", 1000, False)])
-        state = self.host.page(do="import", rows=preview["rows"])
+        state = self.host.page(do="add_spool", spools=preview["rows"])
         self.assertEqual([s["remaining"] for s in state["spools"]], [957, 1000])
         self.assertTrue(self.host.page(do="import_preview", text=text)["rows"][0]["exists"])
         for bad in ("nope", "[]", '{"materials": {}}', '{"materials": {"a": {"remaining_g": "?"}}}'):

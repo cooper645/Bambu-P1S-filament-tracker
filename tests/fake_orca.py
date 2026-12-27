@@ -58,7 +58,7 @@ class Host:
 
     def __init__(self, storage):
         self.storage = str(storage)
-        self.data_dir = os.path.realpath(self.storage.split("orca_plugins")[0] + "orca_plugins")
+        self.data_dir = os.path.realpath(self.storage.split("orca_plugins")[0])
         self.denied = []
         self.posted, self.notes, self.permissions = [], [], {}
         self.slicing = False
@@ -76,11 +76,11 @@ class Host:
                 host.posted.append(json.loads(json.dumps(data, allow_nan=False)))
 
         orca.pages = types.SimpleNamespace(PagesPluginCapabilityBase=Pages)
-        presets = ["SUNLU PETG @BBL X1C", "Generic PETG"]
+        self.presets, self.colors = ["SUNLU PETG @BBL X1C", "Generic PETG"], "#161616;#F72323"
         bundle = types.SimpleNamespace(
-            current_filament_preset_names=lambda: presets,
-            full_config_value=lambda key: "#161616;#F72323" if key == "filament_colour" else None,
-            filaments=types.SimpleNamespace(preset_names=lambda: presets + ["Bambu PLA Basic @BBL X1C"]))
+            current_filament_preset_names=self._preset_names,
+            full_config_value=lambda key: self.colors if key == "filament_colour" else None,
+            filaments=types.SimpleNamespace(preset_names=lambda: self.presets + ["Bambu PLA Basic @BBL X1C"]))
         orca.host = types.SimpleNamespace(
             plugin=types.SimpleNamespace(storage=lambda: self.storage),
             preset_bundle=lambda: bundle,
@@ -91,6 +91,11 @@ class Host:
         spec.loader.exec_module(self.module)
         self.package().register_capabilities()
         self.plugin = self.registered[0]()
+
+    def _preset_names(self):
+        if self.slicing:
+            raise AssertionError("the preset API was used on the slicing thread")
+        return self.presets
 
     def _note(self, level, text, hyper_text="", on_click=None):
         if self.slicing:
