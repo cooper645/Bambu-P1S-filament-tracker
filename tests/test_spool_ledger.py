@@ -314,9 +314,38 @@ class Ams(Case):
         self.add("Black")
         self.assertEqual([p["preset"] for p in self.state()["untracked"]], [GENERIC])
 
-    def test_missing_log_folder_is_harmless(self):
+    def test_the_tab_names_the_step_that_is_missing(self):
+        def why():
+            state = self.state()
+            self.assertEqual(state["ams"], [])
+            return state["ams_why"]
+
+        start = "[info]\t2026-12-27 16:00:00.1[Thread 0x1]:gui mode, Current OrcaSlicer Version 2.5.5\n"
+        self.assertIn("not keeping a log", why())
+        self.log.write_text(start + "[warning]\t2026-12-27 16:30:00.1[Thread 0x1]:something\n")
+        self.assertIn("set Log level to info", why())
+        with self.log.open("a") as log:                     # raised while Orca runs
+            log.write("[info]\t2026-12-27 16:31:00.1[Thread 0x1]:something\n")
+        self.assertIn("Waiting for your printer", why())
+        self.log.write_text(start + "[info]\t2026-12-27 16:00:02.1[Thread 0x1]:[AUDIT] CPython audit hook installed successfully\n")
+        self.assertIn("Waiting for your printer", why())
+        self.report_ams()
+        self.assertIn("not connected to a printer", why())
+        with self.log.open("a") as log:
+            log.write("load_ams_list: 5 items\n")
+        self.assertIn("a form the plugin can't read", why())
+        self.report_ams(*self.LOADED)
+        self.assertEqual((len(self.state()["ams"]), self.state()["ams_why"]), (5, ""))
+        self.log.unlink()
         self.log.parent.rmdir()
-        self.assertEqual(self.state()["ams"], [])
+        self.assertIn("could not be read", why())
+
+    def test_the_list_appears_without_reopening_the_tab(self):
+        self.state()
+        self.assertIsNone(self.host.page(do="poll"))        # nothing new, so the page is left alone
+        self.report_ams(*self.LOADED)
+        self.assertEqual(len(self.host.page(do="poll")["ams"]), 5)
+        self.assertIsNone(self.host.page(do="poll"))
 
     def test_a_new_spool_in_a_slot_takes_over(self):
         self.report_ams(*self.LOADED)

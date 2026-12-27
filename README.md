@@ -39,7 +39,8 @@ A filament in a print goes to the spool with the same preset and colour as in Or
 
 OrcaSlicer 2.5 has no way for a plugin to ask what is in the AMS. Orca does write the slots to its own log each time the printer reports, and the plugin reads the slot, material and colour from there. It keeps nothing else from the log.
 
-- Orca's log level must be "info" or more detailed. That is the default.
+- Orca's log level must be "info" or more detailed. If you have used Orca since version 2.0 to 2.3, yours may still be "warning". Set it under **Help > Troubleshoot Center > Log level**.
+- If the list can't be shown, the tab says why and keeps checking.
 - A slot with no filament set on the Device page shows as empty.
 - If an Orca update changes the log, the list goes away and the tab offers the filaments of your open project instead. Tracking keeps working.
 

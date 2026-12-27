@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.2.0"
+# version = "0.2.1"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -34,6 +34,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from datetime import datetime
 
 import orca
 
@@ -304,12 +305,14 @@ def orca_logs(storage):
 
 
 def read_ams(storage):
-    """[{slot, type, color}] as the printer last reported it, or [] when Orca has not logged any.
-
-    Only the tray lines are used. `type` is "" for a slot that is empty or has no filament set.
+    """(trays, why). Trays are [{slot, type, color}] as the printer last reported them, with type "" for a
+    slot that is empty or has no filament set. Without any, `why` tells the user which step is missing.
     """
     try:
-        for path in orca_logs(storage):
+        logs = orca_logs(storage)
+        if not logs:
+            return [], "Your AMS can't be shown: Orca is not keeping a log in its data folder."
+        for path in logs:
             with open(path, "rb") as handle:
                 size = handle.seek(0, os.SEEK_END)
                 for tail in LOG_TAILS:
@@ -318,14 +321,43 @@ def read_ams(storage):
                     counts = list(TRAY_COUNT.finditer(text))
                     if counts:
                         count = int(counts[-1].group(1))
+                        if not count:
+                            return [], "Your AMS can't be shown: Orca is not connected to a printer with an AMS. " \
+                                       "Select your printer on the Device page."
                         rows = list(TRAY_LINE.finditer(text, 0, counts[-1].start()))
                         if len(rows) >= count:
-                            return [_tray(*row.groups()) for row in rows[len(rows) - count:]]
+                            return [_tray(*row.groups()) for row in rows[len(rows) - count:]], ""
                     if tail >= size:
                         break
+                if counts:
+                    return [], "Your AMS can't be shown: this version of Orca logs it in a form the plugin can't read."
+        if not _logs_info(logs[-1], logs[0]):
+            return [], "Your AMS can't be shown yet because Orca's log level is too low. In Orca, open Help > " \
+                       "Troubleshoot Center and set Log level to info. The list appears here within a few seconds."
+        return [], "Waiting for your printer to report its AMS. Check that it is selected and online on the Device page."
     except (OSError, ValueError) as error:
-        print(f"Spool Ledger: could not read the AMS filaments from Orca's log: {error}")
-    return []
+        return [], f"Your AMS can't be shown: Orca's log could not be read ({error})."
+
+
+def _logs_info(oldest, newest):
+    """Whether Orca logs at "info" or finer, the level of the tray lines.
+
+    Every run starts at info and switches to the user's level once the settings are loaded. Profiles that
+    began with Orca 2.0 to 2.3 have "warning" saved, the default of the time. So the first lines prove
+    nothing: look for one written after the plugin system started, or well after the first line.
+    """
+    with open(oldest, "rb") as handle:
+        head = handle.read(LOG_TAILS[1])
+    if b"[AUDIT] CPython audit hook installed" in head:
+        return True
+    with open(newest, "rb") as handle:
+        handle.seek(max(0, handle.seek(0, os.SEEK_END) - LOG_TAILS[0]))
+        times = re.findall(rb"^\[(?:info|debug|trace)\]\s+(\S+ \d\d:\d\d:\d\d)", handle.read(), re.MULTILINE)
+    first = re.search(rb"^\[\w+\]\s+(\S+ \d\d:\d\d:\d\d)", head, re.MULTILINE)
+    if not times or not first:
+        return False
+    start, last = (datetime.fromisoformat(t.decode()) for t in (first.group(1), times[-1]))
+    return (last - start).total_seconds() > 60
 
 
 def _tray(slot, kind, color):
@@ -746,6 +778,7 @@ PAGE = r"""<!DOCTYPE html>
   button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--orca-accent); outline-offset: 1px; }
   select, input { max-width: 100%; }
   .status { display: flex; gap: 12px; margin-top: 18px; padding: 14px 16px; border: 1px solid var(--orca-border); border-left: 5px solid #ea580c; border-radius: 8px; }
+  .note { margin-top: 12px; padding: 12px 16px; border: 1px solid var(--orca-border); border-radius: 8px; }
   .status.ok { border-left-color: #16a34a; } .status b { display: block; font-size: 15px; }
   .ask { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--orca-border); }
   .ask .grow { min-width: 200px; } .ask input { width: 74px; text-align: right; }
@@ -798,10 +831,8 @@ PAGE = r"""<!DOCTYPE html>
   }
   function weigh(id, label) { return '<label>' + label + ' <input id="' + esc(id) + '" inputmode="decimal" value="1000"> g</label>'; }
   function amsHtml() {
-    if (!S.ams.length) return S.untracked.length ? '<h2>In your open project, not tracked yet</h2>' + S.untracked.map(function (p) {
-        return '<div class="ask">' + dot(p.color) + '<div class="grow name">' + esc(short(p.preset)) + '</div>' + weigh("u-" + p.slot, "Left now") + btn("track", p.slot, "Track it", "main") + '</div>';
-      }).join("") + '<p class="sub muted">To see what is in your AMS here, open the Device page once so Orca connects to the printer.</p>' : active().length ? "" :
-      '<p class="sub muted">To see what is in your AMS here, open the Device page once so Orca connects to the printer.</p>';
+    if (!S.ams.length) return '<div class="note">' + esc(S.ams_why) + ' ' + btn("refresh", "", "Check again", "link") + '</div>' + (S.untracked.length ? '<h2>In your open project, not tracked yet</h2>' + S.untracked.map(function (p) {
+        return '<div class="ask">' + dot(p.color) + '<div class="grow name">' + esc(short(p.preset)) + '</div>' + weigh("u-" + p.slot, "Left now") + btn("track", p.slot, "Track it", "main") + '</div>'; }).join("") : "");
     var open = S.ams.filter(function (t) { return t.type && !t.spool; });
     return '<div class="bar head"><h2 class="grow">Loaded in your AMS</h2>' + (open.length > 1 ? btn("track-all", "", "Track all " + open.length, "main") : "") + '</div>' + S.ams.map(function (t) {
       var s = t.spool && spool(t.spool), head = '<span class="slot muted">' + esc(t.slot) + '</span>' + (t.type ? dot(t.color) : "");
@@ -860,12 +891,13 @@ PAGE = r"""<!DOCTYPE html>
   }
   function render() {
     if (!S) return;
-    var y = window.scrollY, jobs = all ? S.jobs : S.jobs.slice(0, 5), typed = {};
+    var y = window.scrollY, at = document.activeElement, jobs = all ? S.jobs : S.jobs.slice(0, 5), typed = {};
     document.querySelectorAll(".ask input").forEach(function (e) { typed[e.id] = e.value; });
     $("app").innerHTML = statusHtml() + askHtml() + amsHtml() + planHtml() + spoolsHtml() + (S.jobs.length ? '<h2>Prints</h2>' + jobs.map(jobHtml).join("") +
       (S.jobs.length > 5 ? '<p>' + btn("all", "", all ? "Show fewer" : "Show all prints", "link") + '</p>' : "") : "") + moreHtml();
     $("more").addEventListener("toggle", function () { more = this.open; });
     Object.keys(typed).forEach(function (k) { if ($(k)) $(k).value = typed[k]; });
+    if (at && at.id && $(at.id) && $(at.id) !== at) { $(at.id).focus(); if (at.type === "text") $(at.id).setSelectionRange(at.selectionStart, at.selectionEnd); }
     window.scrollTo(0, y);
   }
   function close() { sheet = null; $("modal").innerHTML = ""; }
@@ -936,7 +968,7 @@ PAGE = r"""<!DOCTYPE html>
     var b = ev.target.closest("[data-act]"); if (!b || !S) return;
     var id = b.dataset.id, a = b.dataset.act, p; if (!sheet) fail("");
     if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
-    else if (a === "log") logSheet(); else if (a === "import") importSheet();
+    else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "import") importSheet();
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? t.type && !t.spool : t.slot === id; }).map(function (t) {
       return {name: t.name, type: t.type, color: t.color, remaining: val("a-" + t.slot)}; })});
@@ -959,6 +991,8 @@ PAGE = r"""<!DOCTYPE html>
   // Filaments may have changed in Orca while this tab was hidden.
   function refresh() { if (!document.hidden && S && !sheet) send({do: "refresh"}); }
   document.addEventListener("visibilitychange", refresh); window.addEventListener("focus", refresh);
+  // Orca does not promise either event when its own tabs are switched, and the printer reports at any time.
+  setInterval(function () { if (!document.hidden && S && !sheet) send({do: "poll"}); }, 4000);
   orca.onMessage(function (m) {
     if (m.type === "state") { S = m; if (m.done) { close(); fail(""); } render(); }
     else if (m.type === "preview") previewSheet(m.rows);
@@ -984,7 +1018,8 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         self._sliced = None       # use of the newest exported plate, until SlicingJobComplete
         self._plan = []           # use of the last sliced plate, for the page
         self._project = ([], [])  # filaments of the open project, and every preset name
-        self._ams = []            # filaments the printer last reported
+        self._ams = [], ""        # filaments the printer last reported, or why there are none
+        self._log_seen = None     # the log as it was then
         self._seen = ""           # the last thing that proved tracking works
         self._problem = ""        # why the last slice or print could not be read
 
@@ -1042,15 +1077,25 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             ledger.log_manual(item, msg.get("grams"), msg.get("note"))
         elif action == "low":
             ledger.set_low(msg.get("grams"))
-        elif action not in ("ready", "refresh"):
+        elif action not in ("ready", "refresh", "poll"):
             return
+        before = self._project, self._ams
         self._look()
-        self._push(done=action not in ("ready", "refresh"))
+        if action == "poll" and before == (self._project, self._ams):
+            return
+        self._push(done=action not in ("ready", "refresh", "poll"))
 
     def _look(self):
         """Read the open project and the AMS. UI thread only: the preset API is not safe elsewhere."""
         self._project = self._read_project()
-        self._ams = read_ams(orca.host.plugin.storage())
+        storage = orca.host.plugin.storage()
+        try:
+            seen = [(path, os.stat(path).st_size) for path in orca_logs(storage)]
+        except OSError:
+            seen = None
+        if seen is None or seen != self._log_seen:
+            self._log_seen = seen
+            self._ams = read_ams(storage)
 
     def _push(self, done=False):
         ledger = self.ledger
@@ -1059,9 +1104,10 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             state["project"], state["presets"] = self._project
             state["ams"] = [{**tray, "name": spool_name(tray),
                              "spool": ledger.match({**tray, "preset": ""}) if tray["type"] else None}
-                            for tray in self._ams]
+                            for tray in self._ams[0]]
+            state["ams_why"] = self._ams[1]
             asked = {(norm_preset(w["preset"]), w["color"]) for w in state["waiting"]}
-            state["untracked"] = [] if self._ams else [
+            state["untracked"] = [] if self._ams[0] else [
                 line for line in ledger.matched(self._project[0])
                 if not line["spool"] and (norm_preset(line["preset"]), line["color"]) not in asked]
             state["status"] = self._status(state)

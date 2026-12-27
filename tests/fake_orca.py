@@ -120,4 +120,4 @@ class Host:
             self.plugin.on_message(message)
         finally:
             ACTIVE.pop()
-        return self.posted[-1]
+        return self.posted[-1] if self.posted else None
