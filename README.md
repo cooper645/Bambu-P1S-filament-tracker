@@ -31,7 +31,8 @@ A filament in a print goes to the spool with the same preset and colour as in Or
 
 - A spool added from the AMS has a material and colour. The first print that fits fills in its preset.
 - With several identical spools, prints use the last one used until it is empty, then the next. **Use this one** switches.
-- If no spool fits, the tab asks: track it as a new spool, pick a spool, or ignore it. Your choice is remembered.
+- If the colour is too different to be sure, nothing is deducted yet. Orca and the tab ask whether it was the closest loaded spool of that material. Press **Yes, use it** once and the answer is remembered.
+- If no spool of that material is loaded, the tab asks you to track it, pick a spool or ignore it.
 
 **Plugins can't see the AMS slot you pick in Orca's send dialog.** If you map a filament to a different spool there, press **Wrong spool?** under *Prints* afterwards.
 

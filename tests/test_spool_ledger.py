@@ -291,6 +291,32 @@ class Ams(Case):
         self.assertEqual([s["preset"] for s in spools], [SUNLU, "", SUNLU])
         self.assertEqual([bool(t["spool"]) for t in self.state()["ams"]], [False, True, True, False, True])
 
+    def test_a_doubtful_colour_is_confirmed_once(self):
+        lime, trays = "#D4FF00", [("A1", "PETG", "161616FF"), ("A2", "PETG", "4E9A06FF"), ("A3", "PETG", "FFF72BFF"),
+                                  ("A4", "PLA", "D0FF00FF")]
+        self.report_ams(*trays)
+        yellow = self.track_all()["spools"][2]["id"]
+        self.send([(1, BLACK, 16.73), (3, lime, 1.12)])      # the first real print, near enough
+        ask, = self.state()["waiting"]
+        self.assertEqual((ask["suggest"], ask["slot"], self.left(yellow)), (yellow, "A3", 1000))
+        self.assertIn("Did the 1.12 g of SUNLU PETG in \"Bracket\" come from Yellow PETG?", self.texts())
+        yes = self.host.notes[-1][2]
+        self.assertTrue(yes() and yes())                     # a second press changes nothing
+        self.assertEqual((self.left(yellow), len(self.state()["spools"])), (998.88, 4))
+        self.send([(3, lime, 1.12)])
+        self.assertEqual((self.left(yellow), self.state()["waiting"]), (997.76, []))
+        fresh = self.add("Yellow PETG", "#FFF72B", preset="", type="PETG", in_use=True)
+        self.send([(3, lime, 5)])                            # the answer moves on to the new spool
+        self.host.page(do="retire", id=yellow, value=True)
+        self.send([(3, lime, 5)])
+        self.assertEqual(self.left(fresh), 990)
+
+    def test_no_suggestion_from_another_material(self):
+        self.report_ams(("A1", "PLA", "D0FF00FF"))
+        self.track_all()
+        self.send([(3, "#D4FF00", 5)])
+        self.assertIsNone(self.state()["waiting"][0]["suggest"])
+
     def test_import_recognises_a_spool_added_from_the_ams(self):
         self.report_ams(*self.LOADED)
         self.track_all()

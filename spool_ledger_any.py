@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.2.1"
+# version = "0.2.2"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -61,9 +61,11 @@ def norm_preset(value):
     return " ".join(str(value or "").split()).casefold()
 
 
-def near(one, two):
+def color_gap(one, two):
+    if not one or not two:
+        return 442      # as far apart as black and white
     a, b = ([int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in (one, two))
-    return sum((x - y) ** 2 for x, y in zip(a, b)) <= NEAR_COLOR ** 2
+    return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
 
 
 def is_type(item, kind):
@@ -510,10 +512,12 @@ class Ledger:
         exact = [s for s in same if line["color"] and s["color"] == line["color"]]
         if exact:
             return self._current(exact)
-        linked = self.data["links"].get(self.link_key(line))
-        if any(s["id"] == linked for s in active):
-            return linked
-        close = [s for s in same if line["color"] and s["color"] and near(s["color"], line["color"])]
+        linked = next((s for s in self.data["spools"] if s["id"] == self.data["links"].get(self.link_key(line))), None)
+        if linked:      # a fresh spool of the same filament takes over the answer given for the old one
+            twins = self._twins(linked) or ([] if linked["retired"] else [linked])
+            if twins:
+                return self._current(twins)
+        close = [s for s in same if line["color"] and s["color"] and color_gap(s["color"], line["color"]) <= NEAR_COLOR]
         if len({s["color"] for s in close}) == 1:
             return self._current(close)
         if len(same) == 1 and not same[0]["color"]:
@@ -548,6 +552,21 @@ class Ledger:
                 group["prints"] += 1
                 group["grams"] = round(group["grams"] + line["grams"] * job["fraction"], 2)
             return list(groups.values())
+
+    def suggest(self, job_id, index, loaded):
+        """The spool a waiting filament most likely came from, for the user to confirm.
+
+        That is the closest colour of the same material, among the spools in the AMS (`loaded`) if known,
+        leaving out what the same print already used for its other filaments.
+        """
+        with self.lock:
+            line = self._line(job_id, index)
+            kind = line["type"]
+            taken = {other.get("spool") for other in self.job(job_id)["lines"]}
+            fits = [s for s in self.data["spools"] if not s["retired"] and s["id"] not in taken and is_type(s, kind)
+                    and (not loaded or s["id"] in loaded)]
+            best = min(fits, key=lambda s: color_gap(s["color"], line["color"]), default=None)
+            return best and best["id"]
 
     # -- prints ---------------------------------------------------------------------------------
 
@@ -844,20 +863,25 @@ PAGE = r"""<!DOCTYPE html>
   function askHtml() {
     return S.waiting.map(function (w) {
       var at = '" data-id="' + w.job + '" data-line="' + w.line + '">';
-      return '<div class="ask">' + dot(w.color) + '<div class="grow"><div class="name">' + esc(short(w.preset) || w.type || "Unknown filament") + ' has no spool yet</div><div class="sub muted">Used ' + g(w.grams) + ' in ' + (w.prints > 1 ? w.prints + " prints" : esc(w.name)) + '</div></div>' +
+      var s = w.suggest && spool(w.suggest), used = 'Used ' + g(w.grams) + ' in ' + (w.prints > 1 ? w.prints + " prints" : esc(w.name));
+      var name = esc(short(w.preset) || w.type || "Unknown filament"), ignore = '<button class="link" data-act="ignore' + at + 'Ignore</button></div>';
+      if (s) return '<div class="ask">' + dot(w.color) + '<div class="grow"><div class="name">Was this ' + name + ' your ' + esc(s.name) + '?</div><div class="sub muted">' + used + '. ' + (w.slot ? 'Closest colour in your AMS, slot ' + esc(w.slot) + '.' : 'Closest colour you track.') + '</div></div>' +
+        '<button data-spool="' + s.id + '" data-act="confirm' + at + dot(s.color) + ' Yes, use it</button><button class="quiet" data-act="move' + at + 'No, another</button>' + ignore;
+      return '<div class="ask">' + dot(w.color) + '<div class="grow"><div class="name">' + name + ' has no spool yet</div><div class="sub muted">' + used + '</div></div>' +
         weigh("w-" + w.job + "-" + w.line, "Spool had") + '<button data-act="track-line' + at + 'Track it</button>' +
-        (active().length ? '<button class="quiet" data-act="move' + at + 'Pick a spool</button>' : '') + '<button class="link" data-act="ignore' + at + 'Ignore</button></div>';
+        (active().length ? '<button class="quiet" data-act="move' + at + 'Pick a spool</button>' : '') + ignore;
     }).join("");
   }
   function planHtml() {
-    var need = {}, lines = S.plan.filter(function (l) { return l.spool; });
-    if (!lines.length) return "";
+    var need = {}, lines = S.plan.filter(function (l) { return l.spool; }), rest = S.plan.filter(function (l) { return !l.spool; });
+    if (!S.plan.length) return "";
     lines.forEach(function (l) { need[l.spool] = (need[l.spool] || 0) + l.grams; });
     return '<h2>Last sliced plate</h2>' + Object.keys(need).map(function (id) {
       var s = spool(id), after = s.remaining - need[id];
       return '<div class="line"><span class="num">' + g(need[id]) + '</span>' + dot(s.color) + '<span>' + esc(s.name) + '</span>' +
         (after < 0 ? '<span class="flag">Not enough, short by ' + g(-after) + '</span>' : '<span class="muted">Enough, ' + g(after) + ' left after</span>') + '</div>';
-    }).join("");
+    }).join("") + rest.map(function (l) {
+      return '<div class="line"><span class="num">' + g(l.grams) + '</span>' + dot(l.color) + '<span>' + esc(short(l.preset) || l.type) + '</span><span class="muted">No spool matches yet. You are asked once you print.</span></div>'; }).join("");
   }
   function spoolsHtml() {
     if (!active().length) return "";
@@ -941,8 +965,11 @@ PAGE = r"""<!DOCTYPE html>
   function moveSheet(job, line) {
     var j = S.jobs.find(function (x) { return x.id === job; }), l = j && j.lines[line]; if (!l) return;
     if (!active().length) return fail("Add a spool first.");
-    open("Which spool did this use?", '<p class="muted">' + esc(j.name) + ', ' + g(l.grams) + ' of ' + esc(short(l.preset) || l.type) + '</p><label for="m-spool">Spool</label><select id="m-spool">' + options(l.spool, "Choose a spool") + '</select>', "Save", function () {
-      if (!val("m-spool")) return fail("Choose a spool."); send({do: "assign", id: job, line: line, spool: val("m-spool")}); });
+    open("Which spool did this use?", '<p class="muted">' + esc(j.name) + ', ' + g(l.grams) + ' of ' + esc(short(l.preset) || l.type) + '</p><label for="m-spool">Spool</label><select id="m-spool">' + options(l.spool, "Choose a spool") + (l.spool ? "" : '<option value="new">A spool that is not listed yet</option>') + '</select>' +
+      '<div id="m-new" hidden><label for="m-left">Filament it had before this print (g)</label><input id="m-left" inputmode="decimal" value="1000"></div>', "Save", function () {
+      if (!val("m-spool")) return fail("Choose a spool.");
+      if (val("m-spool") === "new") return send({do: "track_line", id: job, line: line, remaining: val("m-left")});
+      send({do: "assign", id: job, line: line, spool: val("m-spool")}); });
   }
   function logSheet() {
     if (!active().length) return fail("Add a spool first.");
@@ -972,6 +999,7 @@ PAGE = r"""<!DOCTYPE html>
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? t.type && !t.spool : t.slot === id; }).map(function (t) {
       return {name: t.name, type: t.type, color: t.color, remaining: val("a-" + t.slot)}; })});
+    else if (a === "confirm") send({do: "assign", id: id, line: +b.dataset.line, spool: b.dataset.spool});
     else if (a === "swap") spoolSheet(null, id);
     else if (a === "track-line") send({do: "track_line", id: id, line: +b.dataset.line, remaining: val("w-" + id + "-" + b.dataset.line)});
     else if (a === "move") moveSheet(id, +b.dataset.line); else if (a === "ignore") send({do: "ignore", id: id, line: +b.dataset.line});
@@ -984,7 +1012,7 @@ PAGE = r"""<!DOCTYPE html>
   document.addEventListener("keydown", function (ev) { if (ev.key === "Escape" && sheet) close(); });
   document.addEventListener("change", function (ev) {
     var t = ev.target;
-    if (t.id === "f-color") colorSet(); else if (t.id === "low") send({do: "low", grams: t.value});
+    if (t.id === "f-color") colorSet(); else if (t.id === "m-spool") $("m-new").hidden = t.value !== "new"; else if (t.id === "low") send({do: "low", grams: t.value});
     else if (t.id === "f-from") { if (t.value) fill(sources()[+t.value]); else { $("f-preset").value = ""; $("f-name").value = ""; $("f-type").value = ""; $("modal").querySelector("details").open = true; $("f-preset").focus(); } }
     else if (t.id === "i-file" && t.files[0]) { var r = new FileReader(); r.onload = function () { $("i-text").value = r.result; send({do: "import_preview", text: r.result}); }; r.onerror = function () { fail("That file could not be read. Paste its contents instead."); }; r.readAsText(t.files[0]); }
   });
@@ -1102,16 +1130,23 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         with ledger.lock:
             state = {"type": "state", "done": done, **ledger.view(), "plan": ledger.matched(self._plan)}
             state["project"], state["presets"] = self._project
-            state["ams"] = [{**tray, "name": spool_name(tray),
-                             "spool": ledger.match({**tray, "preset": ""}) if tray["type"] else None}
-                            for tray in self._ams[0]]
+            state["ams"] = self._trays()
             state["ams_why"] = self._ams[1]
+            loaded = {tray["spool"]: tray["slot"] for tray in state["ams"] if tray["spool"]}
+            for ask in state["waiting"]:
+                ask["suggest"] = ledger.suggest(ask["job"], ask["line"], loaded)
+                ask["slot"] = loaded.get(ask["suggest"], "")
             asked = {(norm_preset(w["preset"]), w["color"]) for w in state["waiting"]}
             state["untracked"] = [] if self._ams[0] else [
                 line for line in ledger.matched(self._project[0])
                 if not line["spool"] and (norm_preset(line["preset"]), line["color"]) not in asked]
             state["status"] = self._status(state)
         self.post_message(state)
+
+    def _trays(self):
+        """The filaments in the AMS, each with the spool it belongs to."""
+        return [{**tray, "name": spool_name(tray),
+                 "spool": self.ledger.match({**tray, "preset": ""}) if tray["type"] else None} for tray in self._ams[0]]
 
     def _status(self, state):
         def say(ok, title, text):
@@ -1120,7 +1155,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         if self._problem:
             return say(False, "The last job was not tracked", self._problem)
         if state["waiting"]:
-            return say(False, "One thing to do", "Some filament you printed with has no spool yet. Sort it out below.")
+            return say(False, "One thing to do", "Say below which spool a filament came from. You are asked once per filament.")
         if not any(not s["retired"] for s in state["spools"]):
             return say(False, "Not tracking yet", "Track a filament below to start." if state["ams"] or state["untracked"]
                        else "Add your first spool to start.")
@@ -1229,10 +1264,16 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         self._problem = ""
         self._seen = f"Read your last print, \"{job['name']}\": {show(sum(line['grams'] for line in job['lines']))}."
         with ledger.lock:
-            parts, open_lines, below = [], 0, []
-            for line in job["lines"]:
+            parts, open_lines, below, asks = [], 0, [], []
+            loaded = {tray["spool"] for tray in self._trays() if tray["spool"]}
+            for index, line in enumerate(job["lines"]):
                 if not line["spool"]:
-                    open_lines += 1
+                    guess = ledger.suggest(job["id"], index, loaded)
+                    if guess:
+                        asks.append((index, guess, f"Did the {show(line['grams'])} of {spool_name(line)} in "
+                                     f"\"{job['name']}\" come from {ledger.spool(guess)['name']}?"))
+                    else:
+                        open_lines += 1
                     continue
                 spool = ledger.spool(line["spool"])
                 left = ledger.remaining(spool)
@@ -1242,12 +1283,21 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         if parts:
             self._notify("RegularNotificationLevel", "Deducted " + ", ".join(parts) + ".",
                          "Undo", lambda: self._undo(job["id"]))
+        for index, guess, question in asks:
+            self._notify("WarningNotificationLevel", question + " If not, choose the spool in the Spools tab.",
+                         "Yes, use it", lambda index=index, guess=guess: self._confirm(job["id"], index, guess))
         if open_lines:
             self._notify("WarningNotificationLevel",
                          f"\"{job['name']}\" used filament that has no spool yet. Open the Spools tab to track it.")
         if below:
             self._notify("WarningNotificationLevel",
                          f"{', '.join(below)}: should have run out by now. Correct its weight in the Spools tab.")
+
+    def _confirm(self, job_id, index, spool_id):
+        if not self.ledger.job(job_id)["lines"][index].get("spool"):       # else answered in the tab meanwhile
+            self.ledger.assign(job_id, index, spool_id)
+            self._push()
+        return True
 
     def _undo(self, job_id):
         self.ledger.set_fraction(job_id, 0)
