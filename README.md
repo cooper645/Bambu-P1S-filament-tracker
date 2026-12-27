@@ -44,7 +44,9 @@ Find it under **Prints**, then:
 | What happened | What to press |
 |---|---|
 | It never started | **Undo**. The filament goes back on the spools. |
-| It stopped partway | **Only part used**, and enter roughly how far it got |
+| It failed or you stopped it | Usually nothing. Each colour is charged only what it had used by the layer it stopped on, purge included. |
+| The tab says it doesn't know where it stopped | **Where did it stop?**, and enter the layer or the percentage from the printer |
+| The layer it found is wrong | **Change where it stopped** |
 | It came off the wrong spool | **Wrong spool?**, and pick the right one |
 | You pressed Undo by mistake | **Deduct again** |
 
@@ -90,9 +92,10 @@ Spool Ledger is free. If it saves you a failed print, you can [buy me a coffee](
 - **Weights** come from the print file Orca writes to its temporary folder just before sending. The low-spool check reads the sliced G-code.
 - **Spools** are matched by filament preset and colour. A slightly different shade still counts if only one spool fits. A spool added from the AMS gets its preset from the first print that fits.
 - **The AMS list** comes from Orca's own log, because OrcaSlicer 2.5 has no way for a plugin to ask for it. The plugin uses only the slot, material and colour. If an Orca update changes the log, the list goes away, the tab offers the filaments of your open project instead, and tracking keeps working.
-- **"Sent" is not "finished".** If Orca sees a print fail or stop, it shows a notification with an undo. Files stored on the printer without printing are listed but not taken off.
+- **Stopped prints** are worked out from the G-code in the print file. When you send a print, the plugin adds up each filament layer by layer, the way Orca does, and uses the result only if it matches Orca's own totals. The layer the print stopped on comes from Orca's log, and the plugin counts half of that layer. This works for the last 10 prints, one plate at a time. Otherwise a percentage takes the same share off every colour.
+- **"Sent" is not "finished".** If a print stops while Orca is closed, it is corrected when Orca next connects to the printer, if the printer still reports it. Files stored on the printer without printing are listed but not taken off.
 
-**Tested so far:** two-filament tracking, choosing a spool and undo on a P1S with a Mac. Failed prints and the low-spool warning have only been tested against a simulated Orca.
+**Tested so far:** two-filament tracking, choosing a spool and undo on a P1S with a Mac. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Detecting a stopped print and the low-spool warning have only been tested against a simulated Orca.
 
 ## Development
 
@@ -105,6 +108,6 @@ python3 -m unittest discover -s tests
 ### Releasing
 
 1. Raise `version` in the header of `spool_ledger_any.py` and merge that to `main`.
-2. Publish a GitHub release from `main` with the same version as its tag, such as `v0.3.0`. Its notes become the changelog.
+2. Publish a GitHub release from `main` with the same version as its tag, such as `v0.4.0`. Its notes become the changelog.
 
 `publish-orcacloud.yml` then runs the tests and sends the file to Orca Cloud. The version has to be higher than the one there. Pre-releases are not sent. The description and icon are edited on Orca Cloud.

@@ -246,6 +246,109 @@ class Printing(Case):
         self.assertEqual(self.host.notes, [])
 
 
+class Stopped(Case):
+    """Two boxes sliced for a P1S by the real OrcaSlicer 2.5.3: black is 150 layers high, red 40.
+
+    Orca's own totals for it are 14.60 g of black and 8.25 g of red.
+    """
+    DEVICE = "01P00A000000000"
+
+    def setUp(self):
+        super().setUp()
+        self.black, self.red = self.add("Black"), self.add("Red", RED)
+        shutil.copy(pathlib.Path(__file__).parent / "data/two_colours_p1s.3mf", self.meta / ".1.0.3mf")
+        os.utime(self.meta / ".1.0.3mf")
+        self.send(write=False)
+
+    def report(self, device=DEVICE, **values):
+        """A message from the printer as Orca logs it, followed by the event it leads to."""
+        body = json.dumps({"print": {"command": "push_status", "msg": 1, **values}}, separators=(",", ":"))
+        with self.log.open("a") as log:
+            log.write(f"[info]\t2026-12-27 16:00:00.000000[Thread 0x1]:parse_json: dev_id={device}, origin playload={body}\n")
+        if "gcode_state" in values and device == self.DEVICE:
+            self.host.event("PrintStateChanged", name=device, msg=values["gcode_state"])
+
+    def lefts(self):
+        return self.left(self.black), self.left(self.red)
+
+    def used_at(self, kind, index):
+        shares = json.loads(self.host.plugin.ledger.data["jobs"][-1]["profile"])[kind]
+        return tuple(round(1000 - grams * (shares[slot][index] + shares[slot][index + 1]) / 2, 2)
+                     for slot, grams in (("1", 14.6), ("2", 8.25)))
+
+    def test_lengths_agree_with_orca(self):
+        self.assertEqual(self.lefts(), (985.4, 991.75))
+        profile = self.host.module.profile_from_3mf(self.meta / ".1.0.3mf")
+        self.assertEqual({len(v) for v in profile["layers"].values()}, {151})
+        self.assertEqual({len(v) for v in profile["percent"].values()}, {102})
+        self.assertEqual(profile["layers"]["2"][40], 1)            # red is done after its 40 layers
+        self.assertLess(profile["layers"]["1"][40], 0.6)
+        for shares in [*profile["layers"].values(), *profile["percent"].values()]:
+            self.assertEqual(shares, sorted(shares))
+
+    def test_each_colour_is_charged_up_to_the_layer(self):
+        self.report(gcode_state="FINISH", layer_num=150, mc_percent=100)     # still the print before
+        self.report(gcode_state="PREPARE", layer_num=150)
+        self.report(gcode_state="RUNNING", mc_percent=0)
+        for layer in range(1, 61):
+            self.report(layer_num=layer)
+            self.report(device="01P00B", layer_num=120)
+        self.report(gcode_state="FAILED", layer_num=0, mc_percent=0)
+        self.assertEqual(self.lefts(), self.used_at("layers", 59))
+        self.assertEqual(self.left(self.red), 991.75)
+        self.assertGreater(self.left(self.black), 990)
+        self.assertIn("stopped at layer 60 of 150", self.texts())
+        self.assertIn("8.25 g of Red", self.texts())
+        job = self.state()["jobs"][0]
+        self.assertEqual((job["stop"], job["layers"]), ({"at": 60, "of": 150}, 150))
+        self.host.notes[-1][2]()
+        self.assertEqual(self.lefts(), (1000, 1000))
+        self.host.page(do="fraction", id=job["id"], value=1)
+        self.assertEqual(self.lefts(), (985.4, 991.75))
+
+    def test_progress_is_used_without_a_layer(self):
+        self.report(gcode_state="RUNNING", mc_percent="0")
+        self.report(mc_percent="30")
+        self.report(gcode_state="FAILED")
+        self.assertEqual(self.lefts(), self.used_at("percent", 30))
+
+    def test_orca_was_closed_when_it_stopped(self):
+        self.host.plugin.ledger.data["jobs"][-1]["outcome"] = "printing"
+        self.report(gcode_state="FAILED", layer_num=20, mc_percent=25)
+        self.assertEqual(self.lefts(), self.used_at("layers", 19))
+
+    def test_unknown_layer_is_asked_for_not_guessed(self):
+        self.report(gcode_state="PREPARE", layer_num=150, mc_percent=100)
+        self.report(gcode_state="RUNNING")
+        self.report(gcode_state="FAILED", layer_num=150)
+        self.assertEqual(self.lefts(), (985.4, 991.75))
+        self.assertIn("Enter the layer in the Spools tab", self.texts())
+        job = self.state()["jobs"][0]["id"]
+        for layer in ("0", "151", "x"):
+            self.assertEqual(self.host.page(do="stop", id=job, layer=layer, percent="")["type"], "error")
+        self.host.page(do="stop", id=job, layer="20", percent="")
+        self.assertEqual(self.lefts(), self.used_at("layers", 19))
+        self.host.page(do="stop", id=job, layer="", percent="30%")
+        self.assertEqual(self.lefts(), self.used_at("percent", 30))
+
+    def test_a_colour_that_was_not_reached_is_not_asked_about(self):
+        self.host.plugin.ledger.data["jobs"][-1]["lines"][1].update(spool=None, share=0)
+        self.assertEqual(self.state()["waiting"], [])
+
+    def test_without_readable_gcode_every_colour_gets_the_same_share(self):
+        self.send([(1, BLACK, 10), (3, RED, 20)])
+        self.report(gcode_state="RUNNING", layer_num=5)
+        self.report(gcode_state="FAILED")
+        before = self.lefts()
+        self.host.page(do="stop", id=self.state()["jobs"][0]["id"], layer="", percent="50")
+        self.assertEqual(self.lefts(), (before[0] + 5, before[1] + 10))
+
+    def test_only_the_newest_prints_keep_their_profile(self):
+        for _ in range(12):
+            self.send([(1, BLACK, 1)])
+        self.assertNotIn("profile", self.host.plugin.ledger.data["jobs"][0])
+
+
 class Slicing(Case):
     def test_slicing_alone_shows_that_tracking_works(self):
         self.assertEqual(self.state()["status"]["title"], "Not tracking yet")

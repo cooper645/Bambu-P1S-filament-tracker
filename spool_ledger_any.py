@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.3.0"
+# version = "0.4.0"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -13,6 +13,12 @@ How a print is measured
     Just before Orca sends a print it writes the job as a .3mf in its temp folder. That file lists the
     grams, colour and preset of every filament on the plate, purge included. The plugin reads it on
     PrintJobStarted and deducts on PrintJobFinished, which means "sent", not "print completed".
+
+How a stopped print is measured
+    The sent .3mf also holds the G-code. When the print is sent, profile_from_3mf() works out how much of
+    each filament is used by the start of every layer and at every percent of progress. If the print then
+    fails or is stopped, the last layer the printer reported tells what each filament really used. The
+    layer comes from Orca's log too, see read_stop(). When it is not known, the user is asked.
 
 What Orca does not expose
     The AMS slot picked in the send dialog. Filaments are matched to spools by preset and colour, and a
@@ -27,6 +33,7 @@ thread while the UI thread waits for the lock would hang the app.
 import colorsys
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -34,6 +41,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from datetime import datetime
 
 import orca
@@ -44,6 +52,8 @@ FRESH_SECONDS = 600          # a job file older than this belongs to some earlie
 FAILED_WINDOW = 3 * 86400    # how long a sent print may still be reported as failed
 NEAR_COLOR = 48              # RGB distance at which two colours still count as the same filament
 LOG_TAILS = (1 << 20, 1 << 24)  # how much of the end of Orca's log to search, then to retry with
+PROFILES_KEPT = 10           # how many of the newest prints can still be charged by layer
+GCODE_CHUNK = 1 << 23
 GCODE_EDGE = 1024 * 1024     # the config is at one end of a G-code file and the totals at the other
 
 
@@ -192,6 +202,83 @@ def usage_from_3mf(path):
         })
         line["grams"] = round(line["grams"] + grams, 2)
     return [lines[slot] for slot in sorted(lines)]
+
+
+GCODE_MARK = re.compile(rb"^[ \t]*(?:T(\d+)|M73 L(\d+)|M73 P(\d+)|; (FLUSH_START|FLUSH_END))", re.MULTILINE)
+GCODE_EXTRUDE = re.compile(rb"^[ \t]*G[0-3] [^;\nE]*[XYIJ][^;\nE]*E(\.?\d[\d.]*)", re.MULTILINE)
+GCODE_FEED = re.compile(rb"^[ \t]*G[01] E(\.?\d[\d.]*)", re.MULTILINE)
+
+
+def profile_from_3mf(path):
+    """How far each filament of a sent .3mf is used up as the print goes on, or None if that is not certain.
+
+    {"layers": {slot: shares}, "percent": {slot: shares}}: entry n is the share of the filament's total used
+    when layer n+1, or n percent, begins, and the last entry is 1. It counts the way Orca's GCodeProcessor
+    does, and is only trusted if it arrives at the lengths Orca wrote in the file.
+    """
+    with zipfile.ZipFile(path) as archive:
+        plates = [name for name in archive.namelist() if re.fullmatch(r"Metadata/plate_\d+\.gcode", name)]
+        if len(plates) != 1:
+            return None
+        root = ET.fromstring(archive.read("Metadata/slice_info.config"))
+        totals = {int(n.get("id", "0")): float(n.get("used_m", "0")) * 1000 for n in root.iter("filament")}
+        config = json.loads(archive.read("Metadata/project_settings.config"))
+        volume, width = (float((config.get(key) or [default])[0])
+                         for key, default in (("nozzle_volume", 0), ("filament_diameter", 1.75)))
+        with archive.open(plates[0]) as handle:
+            used, layers, percent = _measure(handle, volume / (math.pi / 4 * width ** 2))
+    slots = [slot for slot, length in totals.items() if length > 0]
+    if not slots or any(abs(used.get(slot, 0) - totals[slot]) > max(20, 0.01 * totals[slot]) for slot in slots):
+        return None
+    return {kind: {str(slot): [round(min(1, at.get(slot, 0) / used[slot]), 4) for at in marks] + [1]
+                   for slot in slots} if marks else {}
+            for kind, marks in (("layers", layers), ("percent", percent))}
+
+
+def _measure(handle, nozzle_mm):
+    """({slot: mm}, [the same as each layer begins], [the same as each percent begins]) of a G-code file."""
+    used, layers, percent = {}, [], []
+    slot = before = None
+    left = 0.0          # of the previous filament in the nozzle, which is flushed out first
+    flushing, by_layer = False, True
+
+    def feed(text, start, end):
+        nonlocal left
+        length = sum(map(float, GCODE_EXTRUDE.findall(text, start, end)))
+        if flushing:
+            for value in GCODE_FEED.findall(text, start, end):
+                old = min(left, float(value)) if before else 0
+                left -= old
+                if old:
+                    used[before] = used.get(before, 0) + old
+                length += float(value) - old
+        if slot and length:
+            used[slot] = used.get(slot, 0) + length
+
+    rest = b""
+    while True:
+        chunk = handle.read(GCODE_CHUNK)
+        text = rest + chunk
+        cut = text.rfind(b"\n") + 1 if chunk else len(text)
+        text, rest = text[:cut], text[cut:]
+        at = 0
+        for mark in GCODE_MARK.finditer(text):
+            feed(text, at, mark.start())
+            at = mark.end()
+            tool, layer, done, flush = mark.groups()
+            if tool:
+                if int(tool) < 255 and int(tool) + 1 != slot:      # higher numbers are printer commands
+                    before, slot, left = slot, int(tool) + 1, nozzle_mm
+            elif flush:
+                flushing = flush == b"FLUSH_START"
+            elif layer:
+                by_layer = by_layer and int(layer) > len(layers)      # else objects are printed one by one
+                layers += [dict(used)] * (int(layer) - len(layers))
+            else:
+                percent += [dict(used)] * (int(done) + 1 - len(percent))
+        feed(text, at, len(text))
+        if not chunk:
+            return used, layers if by_layer else [], percent
 
 
 def split_config_strings(text):
@@ -368,6 +455,44 @@ def _tray(slot, kind, color):
     return {"slot": "External" if slot == "Ext" else slot, "type": kind, "color": "" if clear else norm_color(color)}
 
 
+def read_stop(storage, device_id):
+    """(layer, percent) at which the printer's last print stopped, as far as it reported them, else None.
+
+    Orca logs every report of the printer. Those that come before and after a print can still hold the
+    numbers of another one, so only what was reported while printing counts.
+    """
+    line = re.compile(rb"parse_json: dev_id=" + re.escape(device_id.encode()) + rb",[^\n]*? playload=(\{.*)")
+    try:
+        for path in orca_logs(storage):
+            with open(path, "rb") as handle:
+                handle.seek(max(0, handle.seek(0, os.SEEK_END) - LOG_TAILS[1]))
+                text = handle.read()
+            state, seen = "", {}
+            for match in line.finditer(text):
+                if not re.search(rb'"(?:gcode_state|layer_num|mc_percent)"', match.group(1)):
+                    continue
+                try:
+                    report = json.loads(match.group(1)).get("print")
+                except ValueError:
+                    continue
+                if not isinstance(report, dict) or report.get("command", "push_status") != "push_status":
+                    continue
+                new = report.get("gcode_state", state)
+                running = new in ("RUNNING", "PAUSE")
+                if running and state not in ("", "RUNNING", "PAUSE"):
+                    seen = {}
+                if running or not new or (new == "FAILED" and not state):      # the last: Orca was closed meanwhile
+                    seen.update({key: report[key] for key in ("layer_num", "mc_percent") if key in report})
+                elif new not in ("FAILED", state):
+                    seen = {}
+                state = new
+            if state:
+                return tuple(int(seen.get(key) or 0) or None for key in ("layer_num", "mc_percent"))
+    except (OSError, ValueError, TypeError) as error:
+        print(f"Spool Ledger: could not read where the print stopped: {error}")
+    return None, None
+
+
 # ---------------------------------------------------------------------------------------------------
 # The ledger
 # ---------------------------------------------------------------------------------------------------
@@ -476,8 +601,13 @@ class Ledger:
         """False once a newer weight was entered for the spool: that weight already includes the print."""
         return max(job["at"], line.get("assigned_at", 0)) >= spool["base_at"]
 
+    @staticmethod
+    def used(job, line):
+        """Grams of a line that count: all of it, or for a stopped print what this filament used until then."""
+        return line["grams"] * line.get("share", job["fraction"])
+
     def remaining(self, spool):
-        used = sum(line["grams"] * job["fraction"]
+        used = sum(self.used(job, line)
                    for job in self.data["jobs"] for line in job["lines"]
                    if line.get("spool") == spool["id"] and self.counts(job, line, spool))
         return round(spool["base_g"] - used, 2)
@@ -538,7 +668,7 @@ class Ledger:
     def _waiting_lines(self):
         for job in self.data["jobs"]:
             for index, line in enumerate(job["lines"]):
-                if not line.get("spool") and not line.get("ignored") and job["fraction"] > 0:
+                if not line.get("spool") and not line.get("ignored") and self.used(job, line) > 0:
                     yield job, index, line
 
     def waiting(self):
@@ -550,7 +680,7 @@ class Ledger:
                     "job": job["id"], "line": index, "name": job["name"], "prints": 0, "grams": 0,
                     "preset": line["preset"], "type": line["type"], "color": line["color"]})
                 group["prints"] += 1
-                group["grams"] = round(group["grams"] + line["grams"] * job["fraction"], 2)
+                group["grams"] = round(group["grams"] + self.used(job, line), 2)
             return list(groups.values())
 
     def suggest(self, job_id, index, loaded):
@@ -570,14 +700,18 @@ class Ledger:
 
     # -- prints ---------------------------------------------------------------------------------
 
-    def add_job(self, name, usage, kind="print", fraction=1.0, outcome="sent", device=""):
+    def add_job(self, name, usage, kind="print", fraction=1.0, outcome="sent", device="", profile=None):
         with self.lock:
             job = {"id": new_id(), "at": time.time(), "kind": kind, "name": name or "Untitled print",
                    "fraction": fraction, "outcome": outcome, "device": device,
                    "lines": self.matched(usage)}
             for line in job["lines"]:
                 self._learn(line)
+            if profile:
+                job["profile"] = json.dumps(profile, separators=(",", ":"))     # one line in the saved file
             self.data["jobs"].append(job)
+            for old in self.data["jobs"][:-PROFILES_KEPT]:
+                old.pop("profile", None)
             self.save()
             return job
 
@@ -717,7 +851,56 @@ class Ledger:
                 job["fraction"] = min(1.0, max(0.0, float(fraction)))
             except (TypeError, ValueError):
                 raise UserError("Enter a percentage from 0 to 100.") from None
+            job.pop("stop", None)
+            for line in job["lines"]:
+                line.pop("share", None)
             self.save()
+
+    @staticmethod
+    def _shares(job, kind):
+        """[shares] for each line of the job by layer or percent, or None if they are not known."""
+        known = json.loads(job.get("profile", "{}")).get(kind, {})
+        shares = [known.get(str(line["slot"])) for line in job["lines"]]
+        return shares if shares and all(shares) else None
+
+    def set_stop(self, job_id, layer=None, percent=None):
+        """Charge every filament what it had used when the print stopped. False if that can't be worked out."""
+        with self.lock:
+            job = self.job(job_id)
+            for kind, at in (("layers", layer), ("percent", percent)):
+                shares = self._shares(job, kind)
+                # Layers count from 1 and percents from 0. The last entry is the end of the print.
+                index = None if at is None else at - 1 if kind == "layers" else at
+                if not shares or index is None or not 0 <= index < len(shares[0]) - 1:
+                    continue
+                for line, share in zip(job["lines"], shares):      # it stopped somewhere in that layer: take the middle
+                    line["share"] = round((share[index] + share[index + 1]) / 2, 4)
+                total = sum(line["grams"] for line in job["lines"])
+                job["fraction"] = sum(self.used(job, line) for line in job["lines"]) / total
+                job["stop"] = {"at": at, "of": len(shares[0]) - 1} if kind == "layers" else {"percent": at}
+                self.save()
+                return True
+            return False
+
+    def stop_by_hand(self, job_id, layer, percent):
+        def whole(value, what):
+            try:
+                return int(str(value).strip())
+            except ValueError:
+                raise UserError(f"Enter the {what} as a whole number.") from None
+
+        with self.lock:
+            job = self.job(job_id)
+            layers = self._shares(job, "layers")
+            if layers and str(layer or "").strip():
+                if not self.set_stop(job_id, layer=whole(layer, "layer")):
+                    raise UserError(f"Enter a layer from 1 to {len(layers[0]) - 1}.")
+                return
+            at = whole(str(percent or "").strip().rstrip("%"), "percentage")
+            if not 0 <= at <= 100:
+                raise UserError("Enter a percentage from 0 to 100.")
+            if at in (0, 100) or not self.set_stop(job_id, percent=at):
+                self.set_fraction(job_id, at / 100)
 
     def _line(self, job_id, index):
         try:
@@ -790,8 +973,9 @@ class Ledger:
                 lines = []
                 for line in job["lines"]:
                     spool = by_id.get(line.get("spool"))
-                    lines.append({**line, "settled": bool(spool) and not self.counts(job, line, spool)})
-                jobs.append({k: job[k] for k in ("id", "at", "kind", "name", "fraction", "outcome")} | {"lines": lines})
+                    lines.append({**line, "used": round(self.used(job, line), 2), "settled": bool(spool) and not self.counts(job, line, spool)})
+                jobs.append({k: job[k] for k in ("id", "at", "kind", "name", "fraction", "outcome")} | {
+                    "lines": lines, "stop": job.get("stop"), "layers": len((self._shares(job, "layers") or [[0]])[0]) - 1})
             spools = []
             for spool in self.data["spools"]:
                 twins = [] if spool["retired"] else self._twins(spool)
@@ -925,18 +1109,19 @@ PAGE = r"""<!DOCTYPE html>
     return (S.ams.length ? '<h2>In stock</h2><p class="sub muted" style="margin:0">Spools you track that are not in the AMS now.</p>' : '<h2>Spools</h2>') + list.map(function (s) { return spoolRow(s); }).join("");
   }
   function jobHtml(j) {
-    var when = new Date(j.at * 1000).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}), pct = Math.round(j.fraction * 100);
+    var when = new Date(j.at * 1000).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}), pct = j.fraction && Math.max(1, Math.round(j.fraction * 100));
     var state = !j.lines.length ? "Orca gave no weight, so nothing was deducted" : j.outcome === "stored" && !pct ? "Saved to the printer, not deducted" :
-      j.outcome === "cancelled" && !pct ? "Cancelled, not deducted" : (j.outcome === "failed" ? "Print failed, " : "") + (pct === 0 ? "undone, nothing deducted" : pct < 100 ? pct + "% deducted" : "deducted");
+      j.outcome === "cancelled" && !pct ? "Cancelled, not deducted" : (j.outcome === "failed" ? "Print failed, " : "") + (j.stop ? "stopped at " + (j.stop.at ? "layer " + j.stop.at + " of " + j.stop.of : j.stop.percent + "%") + ", only what was used by then is deducted" : pct === 0 ? "undone, nothing deducted" : pct < 100 ? pct + "% deducted" : "deducted");
     var mine = j.lines.filter(function (l) { return l.spool; }), open = mine.filter(function (l) { return !l.settled; });
-    var sum = open.reduce(function (t, l) { return t + l.grams; }, 0), many = new Set(open.map(function (l) { return l.spool; })).size > 1 ? "spools" : "spool";
+    var sum = open.reduce(function (t, l) { return t + (pct ? l.used : l.grams); }, 0), many = new Set(open.map(function (l) { return l.spool; })).size > 1 ? "spools" : "spool";
     var again = j.outcome === "stored" || j.outcome === "cancelled" ? "Deduct" : "Deduct again";
     var help = !mine.length ? "" : !open.length ? "You set the spool's weight after this print, so these buttons no longer change it." :
-      pct ? "Undo puts " + g(sum * j.fraction) + " back on your " + many + "." : again + " takes " + g(sum) + " off your " + many + ".";
+      pct ? "Undo puts " + g(sum) + " back on your " + many + "." : again + " takes " + g(sum) + " off your " + many + ".";
+    var ask = j.outcome === "failed" && !j.stop && j.fraction === 1;
     return '<div class="job' + (pct ? "" : " off") + '"><div class="bar"><div class="grow"><div class="name">' + esc(j.name) + '</div><div class="sub muted">' + esc(when + ", " + state) + '</div></div>' +
-      (!j.lines.length ? "" : pct ? btn("part", j.id, "Only part used", "link") + btn("undo", j.id, "Undo") : btn("redo", j.id, again)) + '</div>' + (help ? '<div class="sub muted right">' + help + '</div>' : "") + j.lines.map(function (l, i) {
+      (!j.lines.length ? "" : pct ? btn("part", j.id, ask ? "Where did it stop?" : j.stop ? "Change where it stopped" : "Only part used", ask ? "main" : "link") + btn("undo", j.id, "Undo") : btn("redo", j.id, again)) + '</div>' + (ask ? '<div class="sub flag">The whole print is still deducted, because the printer did not say where it stopped.</div>' : "") + (help ? '<div class="sub muted right">' + help + '</div>' : "") + j.lines.map(function (l, i) {
       var s = l.spool && spool(l.spool);
-      return '<div class="line"><span class="num">' + g(l.grams * (j.fraction || 1)) + '</span>' + dot(l.color) + '<span>' + esc(s ? s.name : short(l.preset) || l.type) + '</span>' + (s ? "" : '<span class="muted">no spool</span>') +
+      return '<div class="line"><span class="num">' + g(j.fraction ? l.used : l.grams) + '</span>' + dot(l.color) + '<span>' + esc(s ? s.name : short(l.preset) || l.type) + '</span>' + (s ? "" : '<span class="muted">no spool</span>') +
         (l.settled ? '<span class="muted">before the last weight you set</span>' : "") + '<button class="link" data-act="move" data-id="' + j.id + '" data-line="' + i + '">' + (s ? "Wrong spool?" : "Pick a spool") + '</button></div>';
     }).join("") + '</div>';
   }
@@ -1018,7 +1203,7 @@ PAGE = r"""<!DOCTYPE html>
       '<h3>Start</h3><ol><li>Open the Device page once, so Orca connects to your printer. Then come back here.</li><li>Your loaded filament is listed. If a spool is not full, type how many grams are left. A guess is fine.</li><li>Press <b>Track it</b>, or <b>Track all</b>. Now just print.</li></ol>' +
       '<h3>When you change a spool</h3><ul><li><b>Another filament or colour:</b> load it and set it on the Device page. It shows up here with Track it. The old spool moves to In stock and keeps its weight.</li>' +
       '<li><b>A new spool of the same filament:</b> press <b>New spool</b> next to its slot.</li><li><b>Back to an older one of the same filament:</b> press <b>Use this one</b> beside it.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
-      '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> press <b>Undo</b> under Prints.</li><li><b>It stopped halfway:</b> press <b>Only part used</b> and enter how far it got.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
+      '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> press <b>Undo</b> under Prints.</li><li><b>It failed or you stopped it:</b> nothing to do. Each colour is charged only what it had used by the layer it stopped on. If the printer did not report the layer, you are asked for it.</li><li><b>That layer is wrong:</b> press <b>Change where it stopped</b>.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
       '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered.</li>' +
       '<li>Prints started on the printer itself are not seen. Add them under More, <b>Log use by hand</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>Everything stays on this computer.</li></ul>' +
       '<p class="sub muted">Spool Ledger is free. To support it: <span style="user-select:all;-webkit-user-select:all">buymeacoffee.com/cooper645</span> ' + btn("copy", "", "Copy address", "link").replace("<button", '<button type="button"') + '</p>', "Close", close);
@@ -1030,8 +1215,11 @@ PAGE = r"""<!DOCTYPE html>
       send({do: "log", id: val("l-spool"), grams: val("l-g"), note: val("l-note")}); });
   }
   function partSheet(j) {
-    open("Only part used", '<p class="muted">' + esc(j.name) + '</p><label for="p-pct">How much was printed (%)</label><input id="p-pct" type="number" min="0" max="100" value="50">', "Save", function () {
-      send({do: "fraction", id: j.id, value: (val("p-pct") === "" ? NaN : +val("p-pct")) / 100}); });
+    var at = j.stop || {};
+    open("Where did it stop?", '<p class="muted">' + esc(j.name) + '</p>' + (j.layers ? '<label for="p-layer">Layer it stopped on, from 1 to ' + j.layers + '</label><input id="p-layer" inputmode="numeric" value="' + (at.at || "") + '">' : "") +
+      '<label for="p-pct">' + (j.layers ? "Or the progress the printer showed (%)" : "How much was printed (%)") + '</label><input id="p-pct" inputmode="numeric" value="' + (at.percent || "") + '">' +
+      (j.layers ? '<p class="sub muted">Each colour is charged what it had used by then, purge included.</p>' : ""), "Save", function () {
+      send({do: "stop", id: j.id, layer: val("p-layer"), percent: val("p-pct")}); });
   }
   function importSheet() {
     open("Import from Filament Inventory", '<label for="i-file">Choose its JSON export</label><input id="i-file" type="file" accept=".json,application/json"><label for="i-text">Or paste the contents</label><textarea id="i-text" rows="6"></textarea>', "Continue", function () { send({do: "import_preview", text: val("i-text")}); });
@@ -1153,6 +1341,8 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             ledger.delete_spool(item)
         elif action == "fraction":
             ledger.set_fraction(item, msg.get("value"))
+        elif action == "stop":
+            ledger.stop_by_hand(item, msg.get("layer"), msg.get("percent"))
         elif action == "assign":
             ledger.assign(item, msg.get("line"), msg.get("spool"))
         elif action == "track_line":
@@ -1291,7 +1481,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         return ctx.source, ctx.device_id, ctx.job_id, ctx.name
 
     def _on_started(self, ctx):
-        usage = []
+        usage, profile = [], None
         found = find_job_file(self._folders, self._used, time.time())
         if found:
             self._used.add(found)
@@ -1299,10 +1489,14 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
                 usage = usage_from_3mf(found[0])
             except (OSError, ValueError, KeyError, ET.ParseError, zipfile.BadZipFile) as error:
                 print(f"Spool Ledger: could not read the job file: {error}")
-        self._sending[self._key(ctx)] = usage
+            try:
+                profile = profile_from_3mf(found[0])
+            except (OSError, ValueError, KeyError, TypeError, ET.ParseError, zipfile.BadZipFile, zlib.error) as error:
+                print(f"Spool Ledger: a stopped print can't be charged by layer: {error}")
+        self._sending[self._key(ctx)] = usage, profile
 
     def _on_finished(self, ctx, printing):
-        usage = self._sending.pop(self._key(ctx), [])
+        usage, profile = self._sending.pop(self._key(ctx), ([], None))
         code = orca.LifecycleEvtCode
         if ctx.code == code.Error or (ctx.code == code.Warn and not usage):
             return
@@ -1313,7 +1507,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         job = ledger.add_job(ctx.name, usage, kind="print" if printing else "stored",
                              fraction=1.0 if deduct else 0.0,
                              outcome="cancelled" if cancelled else "sent" if printing else "stored",
-                             device=device_tag(ctx.device_id))
+                             device=device_tag(ctx.device_id), profile=profile)
         if deduct:
             self._report(job)
         self._push()
@@ -1368,12 +1562,25 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         return True
 
     def _on_printer_state(self, ctx):
-        job = self.ledger.printer_state(device_tag(ctx.name), ctx.msg)
+        ledger = self.ledger
+        job = ledger.printer_state(device_tag(ctx.name), ctx.msg)
         if job:
-            self._notify("WarningNotificationLevel",
-                         f"\"{job['name']}\" failed or was stopped. Its filament is still deducted. "
-                         "For a part-finished print, use Only part used in the Spools tab.",
-                         "Undo all of it", lambda: self._undo(job["id"]))
+            if ledger.set_stop(job["id"], *read_stop(orca.host.plugin.storage(), ctx.name)):
+                with ledger.lock:
+                    stop = job["stop"]
+                    where = f"layer {stop['at']} of {stop['of']}" if "at" in stop else f"{stop['percent']}%"
+                    used = ", ".join(f"{show(ledger.used(job, line))} of "
+                                     f"{ledger.spool(line['spool'])['name'] if line['spool'] else spool_name(line)}"
+                                     for line in job["lines"])
+                self._notify("RegularNotificationLevel",
+                             f"\"{job['name']}\" stopped at {where}. Deducted only what it had used: {used}. "
+                             "If that is not right, change it in the Spools tab.",
+                             "Undo all of it", lambda: self._undo(job["id"]))
+            else:
+                self._notify("WarningNotificationLevel",
+                             f"\"{job['name']}\" failed or was stopped. All of its filament is still deducted, because "
+                             "the printer did not say where it stopped. Enter the layer in the Spools tab.",
+                             "Undo all of it", lambda: self._undo(job["id"]))
         self._push()
 
     @staticmethod
