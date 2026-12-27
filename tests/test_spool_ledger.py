@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -601,6 +602,14 @@ class Spools(Case):
 
 
 class Page(Case):
+    def test_tab_icon_is_a_file_orca_can_draw(self):
+        path = pathlib.Path(self.host.call("get_icon"))
+        self.assertEqual((path.parent, path.suffix), (self.storage, ".svg"))
+        self.assertEqual(ET.parse(path).getroot().get("height"), "20")
+        path.unlink()
+        path.mkdir()      # the file can't be written: the tab must still open
+        self.assertEqual(self.host.call("get_icon"), "")
+
     def test_theme_is_kept_and_applied_from_the_start(self):
         self.assertIn('data-theme="system">', self.host.plugin.get_ui())
         self.assertEqual(self.host.page(do="theme", value="dark")["theme"], "dark")
