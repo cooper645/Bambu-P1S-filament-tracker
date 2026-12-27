@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.6.0"
+# version = "0.6.1"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -36,6 +36,8 @@ import json
 import math
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -46,7 +48,7 @@ from datetime import datetime
 
 import orca
 
-VERSION = "0.6.0"            # the same as in the header above
+VERSION = "0.6.1"            # the same as in the header above
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
@@ -1181,12 +1183,13 @@ PAGE = r"""<!DOCTYPE html>
   summary { cursor: pointer; font-weight: 600; } #more > summary { display: flex; align-items: center; gap: 11px; min-height: 48px; list-style: none; } #more > summary::-webkit-details-marker { display: none; } #more[open] > summary { border-bottom: 1px solid var(--sl-line); } #more[open] .chev { transform: rotate(90deg); }
   .set { display: flex; align-items: center; justify-content: space-between; gap: 8px 20px; flex-wrap: wrap; padding: 11px 0; border-bottom: 1px solid var(--sl-soft); } .set > :first-child { flex: 1; min-width: 200px; } .set input { width: 74px; text-align: right; }
   .seg { display: flex; border: 1px solid var(--sl-outline); border-radius: 6px; overflow: hidden; } .seg button, .seg button.quiet { border: 0; border-radius: 0; padding: 6px 15px; } .seg button + button, .seg button.quiet + button { border-left: 1px solid var(--sl-outline); } .seg button:focus-visible { outline-offset: -3px; }
-  .pickable { user-select: all; -webkit-user-select: all; overflow-wrap: anywhere; } .empty { padding: 10px 0; margin: 0; } .note button { margin-left: 8px; } .note.ok { border-left: 5px solid #16a34a; }
+  .empty { padding: 10px 0; margin: 0; } .note button { margin-left: 8px; } .note.ok { border-left: 5px solid #16a34a; }
   .steps { list-style: none; margin: 0; padding: 0; } .steps li { display: flex; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--sl-soft); } .steps div > b { display: block; font-size: 14px; } .steps i { flex: none; width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid var(--sl-outline); display: grid; place-items: center; font-style: normal; font-weight: 700; }
   .steps .done div > b { font-weight: 400; color: var(--sl-muted); } .steps .now i { background: var(--orca-accent); border-color: var(--orca-accent); color: #fff; } .steps .done i { background: #16a34a; border-color: #16a34a; color: #fff; } .area .foot { margin: 0; padding: 11px 0; }
   .swap { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--sl-soft); border-radius: 8px; background: var(--sl-panel); }
   footer { position: fixed; left: 0; right: 0; bottom: 0; padding: 0 26px; background: var(--orca-bg); border-top: 1px solid var(--sl-line); font-size: 12px; } footer > div { display: flex; align-items: center; gap: 2px 14px; max-width: 820px; min-height: 36px; margin: 0 auto; }
   footer button.link { display: flex; align-items: center; gap: 6px; text-decoration: none; color: var(--sl-muted); font-size: 12px; } footer button.link:hover { color: var(--orca-fg); text-decoration: underline; } .cup { width: 17px; height: 17px; }
+  .qr { display: block; width: 168px; margin: 0 auto 6px; background: #fff; border-radius: 8px; } #a-done { min-height: 20px; margin-top: 6px; }
   .veil { z-index: 1; position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; overflow: auto; }
   .sheet { background: var(--orca-bg); color: var(--orca-fg); border: 1px solid var(--orca-border); border-radius: 10px; padding: 18px 20px; width: 440px; max-width: 100%; }
   .sheet h2 { margin: 0 0 14px; padding-bottom: 11px; border-bottom: 1px solid var(--sl-line); } .sheet label { display: block; margin: 10px 0 3px; font-size: 12px; color: var(--sl-muted); }
@@ -1201,7 +1204,7 @@ PAGE = r"""<!DOCTYPE html>
 </style></head><body><main>
 <header>%ICON%<h1>Spool Ledger</h1><button class="quiet" data-act="help">How it works</button><button data-act="add">Add spool</button></header>
 <div id="error" role="alert"></div><div id="app"><p class="muted empty">Loading your spools…</p></div>
-</main><footer><div><span id="foot" class="grow muted" role="status">Spool Ledger %VERSION%</span><button class="link" data-act="report">Report a problem</button><button class="link" data-act="coffee">%CUP%Buy me a coffee</button></div></footer><div id="modal"></div>
+</main><footer><div><span class="grow muted">Spool Ledger %VERSION%</span><button class="link" data-act="report">Report a problem</button><button class="link" data-act="coffee">%CUP%Buy me a coffee</button></div></footer><div id="modal"></div>
 <script>
 (function () {
   "use strict";
@@ -1228,7 +1231,7 @@ PAGE = r"""<!DOCTYPE html>
   function pill(s) { return low(s) ? '<span class="low">' + low(s) + '</span>' : ""; }
   function slotOf(s) { var t = S.ams.find(function (t) { return t.spool === s.id; }); return t && t.slot; }
   function names(list) { return list.length > 1 ? list.slice(0, -1).join(", ") + " and " + list[list.length - 1] : list[0]; }
-  var REPORT = "https://github.com/cooper645/Bambu-P1S-filament-tracker/issues/new?template=problem.yml&version=%VERSION%";
+  var REPORT = "%REPORT%", COFFEE = "%COFFEE%";
   var CHEVRON = '<svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   function fold(key, cls, html, first) {      // a line that opens to show more; `first` is whether it starts open
     var open = key in unfolded ? unfolded[key] : !!first;
@@ -1439,13 +1442,16 @@ PAGE = r"""<!DOCTYPE html>
       '<p class="sub muted">It keeps its weight and takes the colour set on the printer.</p>', "Use this spool", function () { send({do: "from_stock", id: val("k-spool"), slot: slot}); });
   }
   function copy(text) {      // the clipboard API is not available in every web view Orca uses
-    var e = document.createElement("textarea"); e.value = text; document.body.appendChild(e); e.select(); var done = document.execCommand("copy"); e.remove(); return done;
+    var e = document.createElement("textarea"); e.value = text; document.body.appendChild(e); e.select(); var done = false; try { done = document.execCommand("copy"); } catch (error) { /* not allowed */ } e.remove(); return done;
   }
-  var footTimer;
-  function footCopy(address, what) {      // Orca would open a link inside this tab, with no way back
-    clearTimeout(footTimer);
-    $("foot").innerHTML = copy(address) ? what + " address copied. Paste it into your browser." : 'Open this in your browser: <span class="pickable">' + esc(address.slice(8).split("?")[0]) + '</span>';
-    footTimer = setTimeout(function () { $("foot").textContent = "Spool Ledger %VERSION%"; }, 12000);
+  function linkSheet(page, title, text, address, qr) {      // a plain link would load inside this tab, with no way back
+    open(title, '<p>' + text + '</p>' + (qr || "") + '<label for="a-link">' + (qr ? "Or use this address" : "Address") + '</label><input id="a-link" readonly value="' + esc(address) + '"><div id="a-done" class="sub" role="status">The first time, Orca asks if it may open your browser. Choose Yes.</div>', "Open in browser", function () { send({do: "open", page: page}); });
+    var bar = $("modal").querySelector(".bar"); bar.firstChild.textContent = "Close"; bar.firstChild.insertAdjacentHTML("afterend", '<button type="button" class="quiet" data-act="copy-link">Copy address</button>');
+    $("a-link").select();
+  }
+  function copyLink() {
+    var box = $("a-link"), done = copy(box.value); box.focus(); box.select();
+    $("a-done").textContent = done ? "Copied. Now paste it into your browser." : "Orca did not allow copying. The address is selected, so press " + (/Mac/.test(navigator.platform) ? "Cmd" : "Ctrl") + "+C.";
   }
   function helpSheet() {
     open("How it works", '<p>Spool Ledger keeps count of the filament on each spool. When you send a print, it takes the weight Orca worked out, purge included, off the spools you used.</p>' +
@@ -1455,8 +1461,8 @@ PAGE = r"""<!DOCTYPE html>
       '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> open it under Prints and press <b>Undo</b>.</li><li><b>It failed or you stopped it:</b> nothing to do. Each colour is charged only what it had used by the layer it stopped on. If the printer did not report the layer, you are asked for it.</li><li><b>That layer is wrong:</b> press <b>Change where it stopped</b>.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
       '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered.</li>' +
       '<li>Prints started on the printer itself are not seen. Add them under Settings and tools, <b>Log use</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>Everything stays on this computer. <b>Save a backup</b> under Settings and tools makes a copy.</li></ul>' +
-      '<h3>Report a problem</h3><p>Tell us on GitHub, with a free account. Copy the address and open it in your browser. It holds the plugin\'s version, and nothing about your spools or prints.<br><span class="pickable">' + REPORT.slice(8).split("?")[0] + '</span> ' + btn("copy", REPORT, "Copy address", "link").replace("<button", '<button type="button"') + '</p>' +
-      '<p class="sub muted">Spool Ledger is free. To support it: <span class="pickable">buymeacoffee.com/cooper645</span> ' + btn("copy", "https://buymeacoffee.com/cooper645", "Copy address", "link").replace("<button", '<button type="button"') + '</p>', "Close", close);
+      '<h3>Report a problem</h3><p>Tell us on GitHub, with a free account. ' + btn("report", "", "Report a problem", "link").replace("<button", '<button type="button"') + '</p>' +
+      '<p class="sub muted">Spool Ledger is free. ' + btn("coffee", "", "Buy me a coffee", "link").replace("<button", '<button type="button"') + '</p>', "Close", close);
     $("modal").querySelector("[data-act=close]").remove(); $("modal").querySelector(".sheet").classList.add("wide");
   }
   function restoreSheet() {
@@ -1491,7 +1497,9 @@ PAGE = r"""<!DOCTYPE html>
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-act]"); if (!b || !S) return;
     var id = b.dataset.id, a = b.dataset.act, p; if (!sheet) { fail(""); saved = ""; }
-    if (a === "report") footCopy(REPORT, "Report"); else if (a === "coffee") footCopy("https://buymeacoffee.com/cooper645", "Coffee page"); else if (a === "copy") { copy(id); b.textContent = "Copied"; } else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
+    if (a === "report") linkSheet("report", "Report a problem", "Problems are reported on GitHub, with a free account. The address holds the plugin's version, and nothing about your spools or prints.", REPORT);
+    else if (a === "copy-link") copyLink();
+    else if (a === "coffee") linkSheet("coffee", "Buy me a coffee", "Spool Ledger is free. If it saves you a failed print, you can buy me a coffee. Scan the code with your phone:", COFFEE, '%QR%'); else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
     else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "import") importSheet(); else if (a === "restore-file") restoreSheet(); else if (a === "backup") { saved = ""; send({do: "backup"}); } else if (a === "undo-restore") send({do: "undo_restore"});
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? t.type && !t.spool : t.slot === id; }).map(function (t) {
@@ -1523,6 +1531,7 @@ PAGE = r"""<!DOCTYPE html>
     if (m.type === "state") { S = m; if (m.done) { close(); fail(""); } render(); }
     else if (m.type === "preview") previewSheet(m.rows); else if (m.type === "backup") confirmSheet(m);
     else if (m.type === "saved") { saved = m.text; fail(""); render(); window.scrollTo(0, 0); }
+    else if (m.type === "opened") { if ($("a-done")) $("a-done").textContent = m.text; }
     else if (m.type === "error") { if (!S) $("app").innerHTML = ""; fail(m.text); }
   });
   send({do: "ready"});
@@ -1533,6 +1542,58 @@ PAGE = r"""<!DOCTYPE html>
 # ---------------------------------------------------------------------------------------------------
 # The plugin
 # ---------------------------------------------------------------------------------------------------
+
+PAGES = {"coffee": "https://buymeacoffee.com/cooper645",
+         "report": f"https://github.com/cooper645/Bambu-P1S-filament-tracker/issues/new?template=problem.yml&version={VERSION}"}
+
+
+def open_page(name):
+    """Open one of PAGES in the user's own browser and return what to tell them.
+
+    Orca shows the user the exact command, asks yes or no, and remembers a yes for that command only.
+    """
+    try:
+        if sys.platform == "win32":
+            os.startfile(PAGES[name])
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", PAGES[name]])
+    except (OSError, KeyError):
+        return "Your browser was not opened. You can copy the address instead."
+    return "Opened in your browser."
+
+
+# A QR code for PAGES["coffee"], one path of dark squares.
+COFFEE_QR = ('<svg class="qr" viewBox="-4 -4 37 37" role="img" aria-label="QR code for buymeacoffee.com/cooper645"><path d="'
+             'M0 0h7v1h-7z M8 0h1v1h-1z M10 0h2v1h-2z M15 0h6v1h-6z M22 0h7v1h-7z M0 1h1v1h-1z M6 1h1v1h-1z M8 1h4v1h-4z M14 '
+             '1h2v1h-2z M18 1h1v1h-1z M22 1h1v1h-1z M28 1h1v1h-1z M0 2h1v1h-1z M2 2h3v1h-3z M6 2h1v1h-1z M9 2h3v1h-3z M13 '
+             '2h3v1h-3z M18 2h1v1h-1z M22 2h1v1h-1z M24 2h3v1h-3z M28 2h1v1h-1z M0 3h1v1h-1z M2 3h3v1h-3z M6 3h1v1h-1z M8 '
+             '3h3v1h-3z M12 3h1v1h-1z M17 3h1v1h-1z M22 3h1v1h-1z M24 3h3v1h-3z M28 3h1v1h-1z M0 4h1v1h-1z M2 4h3v1h-3z M6 '
+             '4h1v1h-1z M9 4h3v1h-3z M13 4h1v1h-1z M19 4h1v1h-1z M22 4h1v1h-1z M24 4h3v1h-3z M28 4h1v1h-1z M0 5h1v1h-1z M6 '
+             '5h1v1h-1z M9 5h1v1h-1z M14 5h1v1h-1z M16 5h1v1h-1z M18 5h2v1h-2z M22 5h1v1h-1z M28 5h1v1h-1z M0 6h7v1h-7z M8 '
+             '6h1v1h-1z M10 6h1v1h-1z M12 6h1v1h-1z M14 6h1v1h-1z M16 6h1v1h-1z M18 6h1v1h-1z M20 6h1v1h-1z M22 6h7v1h-7z M8 '
+             '7h1v1h-1z M13 7h2v1h-2z M17 7h3v1h-3z M0 8h1v1h-1z M2 8h2v1h-2z M5 8h3v1h-3z M9 8h3v1h-3z M13 8h2v1h-2z M16 '
+             '8h2v1h-2z M22 8h1v1h-1z M25 8h1v1h-1z M27 8h2v1h-2z M1 9h1v1h-1z M3 9h1v1h-1z M5 9h1v1h-1z M8 9h2v1h-2z M11 '
+             '9h1v1h-1z M15 9h1v1h-1z M17 9h3v1h-3z M21 9h4v1h-4z M28 9h1v1h-1z M1 10h6v1h-6z M10 10h2v1h-2z M14 10h1v1h-1z '
+             'M16 10h1v1h-1z M18 10h1v1h-1z M21 10h1v1h-1z M26 10h2v1h-2z M0 11h2v1h-2z M7 11h2v1h-2z M11 11h4v1h-4z M18 '
+             '11h7v1h-7z M28 11h1v1h-1z M2 12h2v1h-2z M6 12h2v1h-2z M10 12h1v1h-1z M15 12h3v1h-3z M25 12h2v1h-2z M0 13h2v1h-2z '
+             'M3 13h1v1h-1z M5 13h1v1h-1z M7 13h1v1h-1z M9 13h1v1h-1z M13 13h1v1h-1z M15 13h1v1h-1z M17 13h1v1h-1z M19 '
+             '13h1v1h-1z M22 13h1v1h-1z M26 13h3v1h-3z M0 14h2v1h-2z M4 14h5v1h-5z M11 14h1v1h-1z M14 14h1v1h-1z M16 '
+             '14h2v1h-2z M19 14h2v1h-2z M22 14h2v1h-2z M26 14h3v1h-3z M3 15h1v1h-1z M7 15h2v1h-2z M11 15h1v1h-1z M13 '
+             '15h1v1h-1z M15 15h2v1h-2z M20 15h1v1h-1z M27 15h1v1h-1z M1 16h1v1h-1z M3 16h1v1h-1z M5 16h2v1h-2z M8 16h1v1h-1z '
+             'M16 16h1v1h-1z M18 16h1v1h-1z M20 16h2v1h-2z M24 16h2v1h-2z M27 16h1v1h-1z M3 17h3v1h-3z M9 17h2v1h-2z M12 '
+             '17h2v1h-2z M15 17h3v1h-3z M20 17h1v1h-1z M23 17h1v1h-1z M25 17h3v1h-3z M0 18h1v1h-1z M2 18h5v1h-5z M10 '
+             '18h1v1h-1z M12 18h1v1h-1z M15 18h1v1h-1z M17 18h1v1h-1z M21 18h1v1h-1z M23 18h2v1h-2z M26 18h1v1h-1z M3 '
+             '19h1v1h-1z M5 19h1v1h-1z M7 19h1v1h-1z M9 19h1v1h-1z M11 19h1v1h-1z M15 19h5v1h-5z M21 19h2v1h-2z M26 19h1v1h-1z '
+             'M1 20h1v1h-1z M4 20h4v1h-4z M9 20h5v1h-5z M17 20h10v1h-10z M8 21h1v1h-1z M10 21h1v1h-1z M12 21h3v1h-3z M17 '
+             '21h2v1h-2z M20 21h1v1h-1z M24 21h5v1h-5z M0 22h7v1h-7z M8 22h2v1h-2z M11 22h1v1h-1z M13 22h1v1h-1z M18 '
+             '22h3v1h-3z M22 22h1v1h-1z M24 22h2v1h-2z M27 22h1v1h-1z M0 23h1v1h-1z M6 23h1v1h-1z M8 23h1v1h-1z M10 23h1v1h-1z '
+             'M15 23h2v1h-2z M18 23h1v1h-1z M20 23h1v1h-1z M24 23h2v1h-2z M0 24h1v1h-1z M2 24h3v1h-3z M6 24h1v1h-1z M10 '
+             '24h2v1h-2z M14 24h4v1h-4z M20 24h5v1h-5z M26 24h2v1h-2z M0 25h1v1h-1z M2 25h3v1h-3z M6 25h1v1h-1z M8 25h2v1h-2z '
+             'M11 25h1v1h-1z M14 25h5v1h-5z M21 25h1v1h-1z M24 25h2v1h-2z M28 25h1v1h-1z M0 26h1v1h-1z M2 26h3v1h-3z M6 '
+             '26h1v1h-1z M8 26h3v1h-3z M13 26h2v1h-2z M23 26h1v1h-1z M26 26h1v1h-1z M28 26h1v1h-1z M0 27h1v1h-1z M6 27h1v1h-1z '
+             'M10 27h1v1h-1z M12 27h5v1h-5z M18 27h1v1h-1z M20 27h1v1h-1z M22 27h1v1h-1z M25 27h1v1h-1z M27 27h1v1h-1z M0 '
+             '28h7v1h-7z M8 28h6v1h-6z M18 28h6v1h-6z M27 28h1v1h-1z '
+             '"/></svg>')
 
 # The coffee cup in the footer, and the tab's icon: two spools at an angle. Orca draws it 20 pixels high on a bar that is dark in both themes,
 # or green when the tab is open.
@@ -1586,7 +1647,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             theme = self.ledger.data["theme"]      # set from the start, so the other theme never flashes up
         except (OSError, UserError):               # the page asks again and shows why
             theme = "system"
-        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1).replace("%ICON%", ICON.strip()).replace("%CUP%", CUP).replace("%VERSION%", VERSION)
+        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1).replace("%ICON%", ICON.strip()).replace("%CUP%", CUP).replace("%QR%", COFFEE_QR).replace("%REPORT%", PAGES["report"]).replace("%COFFEE%", PAGES["coffee"]).replace("%VERSION%", VERSION)
 
     @property
     def ledger(self):
@@ -1621,6 +1682,9 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             return
         if action == "backup":
             self.post_message({"type": "saved", "text": self._save_backup()})
+            return
+        if action == "open":
+            self.post_message({"type": "opened", "text": open_page(msg.get("page"))})
             return
         if action in ("restore", "undo_restore"):
             if action == "restore":
