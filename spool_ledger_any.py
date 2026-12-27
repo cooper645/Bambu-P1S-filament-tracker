@@ -1544,7 +1544,7 @@ PAGE = r"""<!DOCTYPE html>
 # ---------------------------------------------------------------------------------------------------
 
 PAGES = {"coffee": "https://buymeacoffee.com/cooper645",
-         "report": f"https://github.com/cooper645/Bambu-P1S-filament-tracker/issues/new?template=problem.yml&version={VERSION}"}
+         "report": f"https://github.com/cooper645/spool-ledger/issues/new?template=problem.yml&version={VERSION}"}
 
 
 def open_page(name):

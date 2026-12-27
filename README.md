@@ -61,7 +61,7 @@ If a print's colour doesn't clearly match one of your spools, nothing is taken o
 ## Questions
 
 **I have more than one AMS.**
-They're all shown: two side by side, and the third and fourth below them. The slots have the names Orca uses, so B2 is the second slot of your second AMS. An AMS HT and a filament on the external holder get their own box. This has only been tested with simulated printer data, so please [say so](https://github.com/cooper645/Bambu-P1S-filament-tracker/issues) if something looks wrong.
+They're all shown: two side by side, and the third and fourth below them. The slots have the names Orca uses, so B2 is the second slot of your second AMS. An AMS HT and a filament on the external holder get their own box. This has only been tested with simulated printer data, so please [say so](https://github.com/cooper645/spool-ledger/issues) if something looks wrong.
 
 **Can I switch between light and dark?**
 Yes, under **Settings and tools > Appearance**. **System** matches OrcaSlicer, which on a Mac follows the Mac's own setting.
@@ -94,7 +94,7 @@ Press **Settings and tools > Save a backup**. Orca asks whether the plugin may w
 Yes. Everything is saved on your computer, and the plugin never connects to the internet or your printer. A backup holds your print names, so think before you share one.
 
 **It still doesn't work.**
-[Report a problem](https://github.com/cooper645/Bambu-P1S-filament-tracker/issues/new?template=problem.yml) and say what the top of the tab says. Please don't attach Orca's log files or a backup, because they can hold details about your printer and prints.
+[Report a problem](https://github.com/cooper645/spool-ledger/issues/new?template=problem.yml) and say what the top of the tab says. Please don't attach Orca's log files or a backup, because they can hold details about your printer and prints.
 
 ## Support
 
