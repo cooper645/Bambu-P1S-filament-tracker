@@ -1010,6 +1010,9 @@ PAGE = r"""<!DOCTYPE html>
     open("Which spool is in " + slot + "?", '<label for="k-spool">Spool from stock</label><select id="k-spool">' + t.stock.map(function (id) { var s = spool(id); return '<option value="' + id + '">' + esc(s.name + ", " + g(s.remaining) + " left") + '</option>'; }).join("") + '</select>' +
       '<p class="sub muted">It keeps its weight and takes the colour set on the printer.</p>', "Use this spool", function () { send({do: "from_stock", id: val("k-spool"), slot: slot}); });
   }
+  function copy(text) {      // the clipboard API is not available in every web view Orca uses
+    var e = document.createElement("textarea"); e.value = text; document.body.appendChild(e); e.select(); document.execCommand("copy"); e.remove();
+  }
   function helpSheet() {
     open("How it works", '<p>Spool Ledger keeps count of the filament on each spool. When you send a print, it takes the weight Orca worked out, purge included, off the spools you used.</p>' +
       '<h3>Start</h3><ol><li>Open the Device page once, so Orca connects to your printer. Then come back here.</li><li>Your loaded filament is listed. If a spool is not full, type how many grams are left. A guess is fine.</li><li>Press <b>Track it</b>, or <b>Track all</b>. Now just print.</li></ol>' +
@@ -1017,7 +1020,8 @@ PAGE = r"""<!DOCTYPE html>
       '<li><b>A new spool of the same filament:</b> press <b>New spool</b> next to its slot.</li><li><b>Back to an older one of the same filament:</b> press <b>Use this one</b> beside it.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
       '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> press <b>Undo</b> under Prints.</li><li><b>It stopped halfway:</b> press <b>Only part used</b> and enter how far it got.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
       '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered.</li>' +
-      '<li>Prints started on the printer itself are not seen. Add them under More, <b>Log use by hand</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>Everything stays on this computer.</li></ul>', "Close", close);
+      '<li>Prints started on the printer itself are not seen. Add them under More, <b>Log use by hand</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>Everything stays on this computer.</li></ul>' +
+      '<p class="sub muted">Spool Ledger is free. To support it: <span style="user-select:all;-webkit-user-select:all">buymeacoffee.com/cooper645</span> ' + btn("copy", "", "Copy address", "link").replace("<button", '<button type="button"') + '</p>', "Close", close);
     $("modal").querySelector("[data-act=close]").remove(); $("modal").querySelector(".sheet").classList.add("wide");
   }
   function logSheet() {
@@ -1043,7 +1047,7 @@ PAGE = r"""<!DOCTYPE html>
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-act]"); if (!b || !S) return;
     var id = b.dataset.id, a = b.dataset.act, p; if (!sheet) fail("");
-    if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
+    if (a === "copy") { copy("https://buymeacoffee.com/cooper645"); b.textContent = "Copied"; } else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
     else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "import") importSheet();
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? t.type && !t.spool : t.slot === id; }).map(function (t) {

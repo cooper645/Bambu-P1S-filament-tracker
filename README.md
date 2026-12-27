@@ -81,6 +81,10 @@ Yes. Everything is saved on your computer, and the plugin never connects to the 
 **It still doesn't work.**
 [Open an issue](https://github.com/cooper645/Bambu-P1S-filament-tracker/issues) and say what the box at the top of the tab says. Please don't attach Orca's log files, because they can hold details about your printer.
 
+## Support
+
+Spool Ledger is free. If it saves you a failed print, you can [buy me a coffee](https://buymeacoffee.com/cooper645).
+
 ## How it works inside
 
 - **Weights** come from the print file Orca writes to its temporary folder just before sending. The low-spool check reads the sliced G-code.
