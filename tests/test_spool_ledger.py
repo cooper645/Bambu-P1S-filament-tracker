@@ -317,6 +317,51 @@ class Ams(Case):
         self.send([(3, "#D4FF00", 5)])
         self.assertIsNone(self.state()["waiting"][0]["suggest"])
 
+    def stock(self):
+        return {s["name"]: s["stock"] for s in self.state()["spools"]}
+
+    def test_spools_out_of_the_ams_are_in_stock(self):
+        self.report_ams(("A1", "PETG", "161616FF"), ("A2", "PLA", "FFFFFFFF"))
+        self.track_all()
+        self.assertEqual(self.stock(), {"Black PETG": False, "White PLA": False})
+        self.send([(1, BLACK, 100)])
+        self.report_ams(("A1", "PETG", "F72323FF"), ("A2", "PLA", "FFFFFFFF"))      # black swapped for red
+        state = self.track_all()
+        self.assertEqual(self.stock(), {"Black PETG": True, "White PLA": False, "Red PETG": False})
+        self.assertEqual(state["spools"][0]["remaining"], 900)
+        self.report_ams(("A1", "PETG", "161616FF"), ("A2", "PLA", "FFFFFFFF"))      # and back
+        self.assertEqual(self.stock(), {"Black PETG": False, "White PLA": False, "Red PETG": True})
+        self.report_ams()                                                           # AMS unknown: claim nothing
+        self.assertEqual(set(self.stock().values()), {None})
+
+    def test_new_spool_moves_the_old_one_to_stock_and_back(self):
+        self.report_ams(("A1", "PETG", "161616FF"))
+        old = self.track_all()["spools"][0]["id"]
+        self.add("Fresh", preset="", type="PETG", in_use=True)
+        self.assertEqual(self.stock(), {"Black PETG": True, "Fresh": False})
+        self.host.page(do="use", id=old)
+        self.assertEqual(self.stock(), {"Black PETG": False, "Fresh": True})
+
+    def test_two_slots_never_share_a_spool(self):
+        self.report_ams(("Ext", "PETG", "161616FF"), ("A1", "PETG", "161616FF"), ("A2", "PETG", "161616FF"))
+        self.add("Black", preset="", type="PETG")
+        self.assertEqual([bool(t["spool"]) for t in self.state()["ams"]], [False, True, False])
+        self.add("Black 2", preset="", type="PETG")
+        self.assertEqual([bool(t["spool"]) for t in self.state()["ams"]], [False, True, True])
+        self.assertEqual(self.stock(), {"Black": False, "Black 2": False})
+
+    def test_a_shelf_spool_is_loaded_under_the_printers_colour(self):
+        shelf = self.add("Red refill", "#AA0000", left=400)
+        self.add("White", "#FFFFFF", preset="Bambu PLA Basic @BBL X1C")
+        self.report_ams(("A1", "PETG", "F72323FF"))
+        self.assertEqual(self.state()["ams"][0]["stock"], [shelf])
+        state = self.host.page(do="from_stock", id=shelf, slot="A1")
+        self.assertEqual((state["ams"][0]["spool"], len(state["spools"])), (shelf, 2))
+        self.send([(3, "#AA0000", 10)])                      # the project still has the old colour
+        self.send([(3, RED, 10)])
+        self.assertEqual(self.left(shelf), 380)
+        self.assertEqual(self.host.page(do="from_stock", id=shelf, slot="A4")["type"], "error")
+
     def test_import_recognises_a_spool_added_from_the_ams(self):
         self.report_ams(*self.LOADED)
         self.track_all()

@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.2.4"
+# version = "0.3.0"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -670,6 +670,30 @@ class Ledger:
             self._put_in_use(self.spool(spool_id))
             self.save()
 
+    def load(self, spool_id, tray):
+        """A spool from the shelf went into the AMS under a slightly different colour than it was added with."""
+        with self.lock:
+            spool = self.spool(spool_id)
+            if spool["preset"] and spool["color"] and spool["color"] != tray["color"]:
+                self.data["links"][self.link_key(spool)] = spool_id      # prints may still use the old colour
+            spool["type"], spool["color"] = tray["type"], tray["color"] or spool["color"]
+            self._put_in_use(spool)
+            self.save()
+
+    def place(self, trays):
+        """The spool in each tray, or None: [spool id]. Two trays never share a spool."""
+        with self.lock:
+            placed, taken = [None] * len(trays), set()
+            # The external holder keeps its last filament set when it is empty, so the AMS slots go first.
+            for index in sorted(range(len(trays)), key=lambda i: trays[i]["slot"] == "External"):
+                found = self.match({**trays[index], "preset": ""}) if trays[index]["type"] else None
+                if found and found in taken:
+                    twins = [s for s in self._twins(self.spool(found)) if s["id"] not in taken]
+                    found = self._current(twins) if twins else None
+                placed[index] = found
+                taken.add(found)
+            return placed
+
     def retire(self, spool_id, retired):
         with self.lock:
             spool = self.spool(spool_id)
@@ -820,9 +844,11 @@ PAGE = r"""<!DOCTYPE html>
   .sheet input[type=color] { width: 52px; height: 30px; padding: 2px; } .sheet details { margin-top: 16px; }
   .sheet .bar { margin-top: 18px; justify-content: flex-end; }
   .sheet label.pick { display: flex; gap: 8px; align-items: center; margin: 0; padding: 9px 0; font-size: 13px; border-bottom: 1px solid var(--orca-border); }
-  @media (max-width: 620px) { .row { grid-template-columns: 14px minmax(0, 1fr) auto auto; } .row .gauge { display: none; } }
+  .row.in { grid-template-columns: 52px minmax(0, 1fr) 120px 84px auto; } .lead { display: flex; gap: 10px; align-items: center; } .row.in .slot { min-width: 28px; }
+  .sheet.wide { width: 620px; } .sheet h3 { font-size: 13px; margin: 16px 0 4px; } .sheet ul, .sheet ol { margin: 0; padding-left: 20px; } .sheet li { margin: 4px 0; }
+  @media (max-width: 620px) { .row.in { grid-template-columns: 52px minmax(0, 1fr) auto; } .row.in .bar { grid-column: 2 / -1; } .row { grid-template-columns: 14px minmax(0, 1fr) auto auto; } .row .gauge { display: none; } }
 </style></head><body><main>
-<header><h1>Spool Ledger</h1><button data-act="add">Add spool</button></header>
+<header><h1>Spool Ledger</h1><button class="quiet" data-act="help">How it works</button><button data-act="add">Add spool</button></header>
 <div id="error" role="alert"></div><div id="app"><p class="muted empty">Loading your spools…</p></div>
 </main><div id="modal"></div>
 <script>
@@ -856,8 +882,8 @@ PAGE = r"""<!DOCTYPE html>
     return '<div class="bar head"><h2 class="grow">Loaded in your AMS</h2>' + (open.length > 1 ? btn("track-all", "", "Track all " + open.length, "main") : "") + '</div>' + S.ams.map(function (t) {
       var s = t.spool && spool(t.spool), head = '<span class="slot muted">' + esc(t.slot) + '</span>' + (t.type ? dot(t.color) : "");
       if (!t.type) return t.slot === "External" ? "" : '<div class="ask">' + head + '<span class="grow muted">Empty, or its filament is not set on the Device page</span></div>';
-      if (s) return '<div class="ask">' + head + '<div class="grow name">' + esc(s.name) + '</div><span class="num">' + g(s.remaining) + ' left</span>' + btn("swap", t.slot, "New spool") + '</div>';
-      return '<div class="ask">' + head + '<div class="grow name">' + esc(t.name) + '</div>' + weigh("a-" + t.slot, "Left now") + btn("track-ams", t.slot, "Track it", open.length > 1 ? "quiet" : "main") + '</div>';
+      if (s) return spoolRow(s, t.slot);
+      return '<div class="ask">' + head + '<div class="grow name">' + esc(t.name) + '</div>' + weigh("a-" + t.slot, "Left now") + btn("track-ams", t.slot, "Track it", open.length > 1 ? "quiet" : "main") + (t.stock.length ? btn("stock", t.slot, "It was in stock") : "") + '</div>';
     }).join("");
   }
   function askHtml() {
@@ -883,17 +909,20 @@ PAGE = r"""<!DOCTYPE html>
     }).join("") + rest.map(function (l) {
       return '<div class="line"><span class="num">' + g(l.grams) + '</span>' + dot(l.color) + '<span>' + esc(short(l.preset) || l.type) + '</span><span class="muted">No spool matches yet. You are asked once you print.</span></div>'; }).join("");
   }
+  function spoolRow(s, slot) {
+    var p = Math.max(0, Math.min(100, 100 * s.remaining / (s.full_g || 1000)));
+    var note = !s.preset && !s.type ? "No filament preset set, so prints can't find it" : s.twin ? "You have another like this. " + (s.current ? "Prints use this one." : btn("use", s.id, "Use this one", "link")) : "";
+    var warn = s.remaining < 0 ? "Check weight" : s.remaining < S.low_g ? "Low" : "";
+    return '<div class="row' + (slot ? " in" : "") + '">' + (slot ? '<span class="lead"><span class="slot muted">' + esc(slot) + '</span>' + dot(s.color) + '</span>' : dot(s.color)) +
+      '<div><div class="name">' + esc(s.name) + '</div>' + (note ? '<div class="sub muted">' + note + '</div>' : '') + '</div>' +
+      '<div class="gauge" aria-hidden="true"><i style="width:' + p + '%;background:' + esc(s.color || "#888888") + '"></i></div>' +
+      '<div class="right"><span class="num' + (warn ? " flag" : "") + '">' + g(s.remaining) + '</span>' + (warn ? '<div class="sub flag">' + warn + '</div>' : '') + '</div>' +
+      '<div class="bar">' + (slot ? btn("swap", slot, "New spool") : s.remaining <= 0 ? btn("retire", s.id, "Finished") : "") + btn("edit", s.id, "Edit") + '</div></div>';
+  }
   function spoolsHtml() {
-    if (!active().length) return "";
-    return '<h2>Spools</h2>' + active().map(function (s) {
-      var p = Math.max(0, Math.min(100, 100 * s.remaining / (s.full_g || 1000)));
-      var note = !s.preset && !s.type ? "No filament preset set, so prints can't find it" : s.twin ? (s.current ? "Same as another spool. Prints use this one." : "Same as another spool") : "";
-      var warn = s.remaining < 0 ? "Check weight" : s.remaining < S.low_g ? "Low" : "";
-      return '<div class="row">' + dot(s.color) + '<div><div class="name">' + esc(s.name) + '</div>' + (note ? '<div class="sub muted">' + note + (s.twin && !s.current ? btn("use", s.id, "Use this one", "link") : "") + '</div>' : '') + '</div>' +
-        '<div class="gauge" aria-hidden="true"><i style="width:' + p + '%;background:' + esc(s.color || "#888888") + '"></i></div>' +
-        '<div class="right"><span class="num' + (warn ? " flag" : "") + '">' + g(s.remaining) + '</span>' + (warn ? '<div class="sub flag">' + warn + '</div>' : '') + '</div>' +
-        '<div class="bar">' + btn("edit", s.id, "Edit") + '</div></div>';
-    }).join("");
+    var list = active(); if (S.ams.length) list = list.filter(function (s) { return s.stock; });
+    if (!list.length) return "";
+    return (S.ams.length ? '<h2>In stock</h2><p class="sub muted" style="margin:0">Spools you track that are not in the AMS now.</p>' : '<h2>Spools</h2>') + list.map(function (s) { return spoolRow(s); }).join("");
   }
   function jobHtml(j) {
     var when = new Date(j.at * 1000).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}), pct = Math.round(j.fraction * 100);
@@ -976,6 +1005,21 @@ PAGE = r"""<!DOCTYPE html>
       if (val("m-spool") === "new") return send({do: "track_line", id: job, line: line, remaining: val("m-left")});
       send({do: "assign", id: job, line: line, spool: val("m-spool")}); });
   }
+  function stockSheet(slot) {
+    var t = S.ams.find(function (x) { return x.slot === slot; });
+    open("Which spool is in " + slot + "?", '<label for="k-spool">Spool from stock</label><select id="k-spool">' + t.stock.map(function (id) { var s = spool(id); return '<option value="' + id + '">' + esc(s.name + ", " + g(s.remaining) + " left") + '</option>'; }).join("") + '</select>' +
+      '<p class="sub muted">It keeps its weight and takes the colour set on the printer.</p>', "Use this spool", function () { send({do: "from_stock", id: val("k-spool"), slot: slot}); });
+  }
+  function helpSheet() {
+    open("How it works", '<p>Spool Ledger keeps count of the filament on each spool. When you send a print, it takes the weight Orca worked out, purge included, off the spools you used.</p>' +
+      '<h3>Start</h3><ol><li>Open the Device page once, so Orca connects to your printer. Then come back here.</li><li>Your loaded filament is listed. If a spool is not full, type how many grams are left. A guess is fine.</li><li>Press <b>Track it</b>, or <b>Track all</b>. Now just print.</li></ol>' +
+      '<h3>When you change a spool</h3><ul><li><b>Another filament or colour:</b> load it and set it on the Device page. It shows up here with Track it. The old spool moves to In stock and keeps its weight.</li>' +
+      '<li><b>A new spool of the same filament:</b> press <b>New spool</b> next to its slot.</li><li><b>Back to an older one of the same filament:</b> press <b>Use this one</b> beside it.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
+      '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> press <b>Undo</b> under Prints.</li><li><b>It stopped halfway:</b> press <b>Only part used</b> and enter how far it got.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
+      '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered.</li>' +
+      '<li>Prints started on the printer itself are not seen. Add them under More, <b>Log use by hand</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>Everything stays on this computer.</li></ul>', "Close", close);
+    $("modal").querySelector("[data-act=close]").remove(); $("modal").querySelector(".sheet").classList.add("wide");
+  }
   function logSheet() {
     if (!active().length) return fail("Add a spool first.");
     open("Log use by hand", '<label for="l-spool">Spool</label><select id="l-spool">' + options("", "Choose a spool") + '</select><label for="l-g">Used (g)</label><input id="l-g" inputmode="decimal"><label for="l-note">What for, optional</label><input id="l-note" maxlength="120">', "Deduct", function () {
@@ -999,7 +1043,7 @@ PAGE = r"""<!DOCTYPE html>
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-act]"); if (!b || !S) return;
     var id = b.dataset.id, a = b.dataset.act, p; if (!sheet) fail("");
-    if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
+    if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
     else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "import") importSheet();
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? t.type && !t.spool : t.slot === id; }).map(function (t) {
@@ -1094,6 +1138,11 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             ledger.edit_spool(item, msg["values"])
         elif action == "use":
             ledger.use(item)
+        elif action == "from_stock":
+            tray = next((t for t in self._ams[0] if t["slot"] == msg.get("slot") and t["type"]), None)
+            if not tray:
+                raise UserError("That slot has changed. Try again.")
+            ledger.load(item, tray)
         elif action == "retire":
             ledger.retire(item, msg.get("value"))
         elif action == "delete_spool":
@@ -1138,6 +1187,11 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             state["ams"] = self._trays()
             state["ams_why"] = self._ams[1]
             loaded = {tray["spool"]: tray["slot"] for tray in state["ams"] if tray["spool"]}
+            for spool in state["spools"]:      # None: the AMS is not known, so neither is what is on the shelf
+                spool["stock"] = spool["id"] not in loaded if state["ams"] and not spool["retired"] else None
+            for tray in state["ams"]:
+                tray["stock"] = [s["id"] for s in state["spools"]
+                                 if s["stock"] and not tray["spool"] and is_type(s, tray["type"])]
             for ask in state["waiting"]:
                 ask["suggest"] = ledger.suggest(ask["job"], ask["line"], loaded)
                 ask["slot"] = loaded.get(ask["suggest"], "")
@@ -1150,8 +1204,8 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
 
     def _trays(self):
         """The filaments in the AMS, each with the spool it belongs to."""
-        return [{**tray, "name": spool_name(tray),
-                 "spool": self.ledger.match({**tray, "preset": ""}) if tray["type"] else None} for tray in self._ams[0]]
+        trays = self._ams[0]
+        return [{**tray, "name": spool_name(tray), "spool": spool} for tray, spool in zip(trays, self.ledger.place(trays))]
 
     def _status(self, state):
         def say(ok, title, text):
