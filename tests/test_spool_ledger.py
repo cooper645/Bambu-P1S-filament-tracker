@@ -289,6 +289,11 @@ class Stopped(Case):
         for shares in [*profile["layers"].values(), *profile["percent"].values()]:
             self.assertEqual(shares, sorted(shares))
 
+    def test_printers_that_flush_on_their_own_agree_too(self):
+        """Newer models (P2S, H2 series, X2D, A2L) list their flushing as ;VG1 comments. Sliced for a P2S."""
+        profile = self.host.module.profile_from_3mf(DATA.with_name("two_colours_p2s.3mf"))
+        self.assertEqual({len(v) for v in profile["layers"].values()}, {151})
+
     def test_each_colour_is_charged_up_to_the_layer(self):
         self.report(gcode_state="FINISH", layer_num=150, mc_percent=100)     # still the print before
         self.report(gcode_state="PREPARE", layer_num=150)
@@ -688,6 +693,8 @@ class Browser(Case):
             run.assert_called_once_with(["open", "https://buymeacoffee.com/cooper645"])
             self.assertIn("not opened", self.host.page(do="open", page="https://example.com")["text"])
             self.assertEqual(run.call_count, 1)
+            self.host.page(do="open", page="works")
+            self.assertIn("template=works.yml", run.call_args.args[0][1])
 
     def test_windows_opens_the_address_itself(self):
         with mock.patch.object(sys, "platform", "win32"), mock.patch.object(os, "startfile", create=True) as start:

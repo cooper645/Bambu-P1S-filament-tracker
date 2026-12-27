@@ -215,9 +215,10 @@ def usage_from_3mf(path):
     return [lines[slot] for slot in sorted(lines)]
 
 
-GCODE_MARK = re.compile(rb"^[ \t]*(?:T(\d+)|M73 L(\d+)|M73 P(\d+)|; (FLUSH_START|FLUSH_END))", re.MULTILINE)
+GCODE_MARK = re.compile(rb"^[ \t]*(?:T(\d+)|M73 L(\d+)|M73 P(\d+)|; (V?FLUSH_START|V?FLUSH_END))", re.MULTILINE)
 GCODE_EXTRUDE = re.compile(rb"^[ \t]*G[0-3] [^;\nE]*[XYIJ][^;\nE]*E(\.?\d[\d.]*)", re.MULTILINE)
 GCODE_FEED = re.compile(rb"^[ \t]*G[01] E(\.?\d[\d.]*)", re.MULTILINE)
+GCODE_FEED_BY_PRINTER = re.compile(rb"^[ \t]*;VG1 E(\.?\d[\d.]*)", re.MULTILINE)      # newer printers flush on their own
 
 
 def profile_from_3mf(path):
@@ -251,13 +252,13 @@ def _measure(handle, nozzle_mm):
     used, layers, percent = {}, [], []
     slot = before = None
     left = 0.0          # of the previous filament in the nozzle, which is flushed out first
-    flushing, by_layer = False, True
+    flushing, by_layer = None, True      # flushing: the pattern of the moves that flush right now
 
     def feed(text, start, end):
         nonlocal left
         length = sum(map(float, GCODE_EXTRUDE.findall(text, start, end)))
         if flushing:
-            for value in GCODE_FEED.findall(text, start, end):
+            for value in flushing.findall(text, start, end):
                 old = min(left, float(value)) if before else 0
                 left -= old
                 if old:
@@ -281,7 +282,7 @@ def _measure(handle, nozzle_mm):
                 if int(tool) < 255 and int(tool) + 1 != slot:      # higher numbers are printer commands
                     before, slot, left = slot, int(tool) + 1, nozzle_mm
             elif flush:
-                flushing = flush == b"FLUSH_START"
+                flushing = {b"FLUSH_START": GCODE_FEED, b"VFLUSH_START": GCODE_FEED_BY_PRINTER}.get(flush)
             elif layer:
                 by_layer = by_layer and int(layer) > len(layers)      # else objects are printed one by one
                 layers += [dict(used)] * (int(layer) - len(layers))
@@ -1231,7 +1232,7 @@ PAGE = r"""<!DOCTYPE html>
   function pill(s) { return low(s) ? '<span class="low">' + low(s) + '</span>' : ""; }
   function slotOf(s) { var t = S.ams.find(function (t) { return t.spool === s.id; }); return t && t.slot; }
   function names(list) { return list.length > 1 ? list.slice(0, -1).join(", ") + " and " + list[list.length - 1] : list[0]; }
-  var REPORT = "%REPORT%", COFFEE = "%COFFEE%";
+  var REPORT = "%REPORT%", WORKS = "%WORKS%", COFFEE = "%COFFEE%";
   var CHEVRON = '<svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   function fold(key, cls, html, first) {      // a line that opens to show more; `first` is whether it starts open
     var open = key in unfolded ? unfolded[key] : !!first;
@@ -1497,7 +1498,8 @@ PAGE = r"""<!DOCTYPE html>
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-act]"); if (!b || !S) return;
     var id = b.dataset.id, a = b.dataset.act, p; if (!sheet) { fail(""); saved = ""; }
-    if (a === "report") linkSheet("report", "Report a problem", "Problems are reported on GitHub, with a free account. The address holds the plugin's version, and nothing about your spools or prints.", REPORT);
+    if (a === "report") linkSheet("report", "Report a problem", 'Problems are reported on GitHub, with a free account. The address holds the plugin\'s version, and nothing about your spools or prints.</p><p>No problem at all? ' + btn("works", "", "Tell us it works on your printer", "link").replace("<button", '<button type="button"'), REPORT);
+    else if (a === "works") linkSheet("works", "It works on my printer", "Your report helps others with the same printer. It is a short form on GitHub, with a free account, and anyone can read it. The address holds the plugin's version, and nothing about your spools or prints.", WORKS);
     else if (a === "copy-link") copyLink();
     else if (a === "coffee") linkSheet("coffee", "Buy me a coffee", "Spool Ledger is free. If it saves you a failed print, you can buy me a coffee. Scan the code with your phone:", COFFEE, '%QR%'); else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
     else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "import") importSheet(); else if (a === "restore-file") restoreSheet(); else if (a === "backup") { saved = ""; send({do: "backup"}); } else if (a === "undo-restore") send({do: "undo_restore"});
@@ -1544,7 +1546,8 @@ PAGE = r"""<!DOCTYPE html>
 # ---------------------------------------------------------------------------------------------------
 
 PAGES = {"coffee": "https://buymeacoffee.com/cooper645",
-         "report": f"https://github.com/cooper645/spool-ledger/issues/new?template=problem.yml&version={VERSION}"}
+         "report": f"https://github.com/cooper645/spool-ledger/issues/new?template=problem.yml&version={VERSION}",
+         "works": f"https://github.com/cooper645/spool-ledger/issues/new?template=works.yml&version={VERSION}"}
 
 
 def open_page(name):
@@ -1647,7 +1650,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             theme = self.ledger.data["theme"]      # set from the start, so the other theme never flashes up
         except (OSError, UserError):               # the page asks again and shows why
             theme = "system"
-        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1).replace("%ICON%", ICON.strip()).replace("%CUP%", CUP).replace("%QR%", COFFEE_QR).replace("%REPORT%", PAGES["report"]).replace("%COFFEE%", PAGES["coffee"]).replace("%VERSION%", VERSION)
+        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1).replace("%ICON%", ICON.strip()).replace("%CUP%", CUP).replace("%QR%", COFFEE_QR).replace("%REPORT%", PAGES["report"]).replace("%COFFEE%", PAGES["coffee"]).replace("%WORKS%", PAGES["works"]).replace("%VERSION%", VERSION)
 
     @property
     def ledger(self):

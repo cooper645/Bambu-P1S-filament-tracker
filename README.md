@@ -7,7 +7,31 @@
   <img alt="The Spools tab, with the loaded spools, the ones in stock and the latest prints" src="docs/spools-tab.png">
 </picture>
 
-You need [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) 2.5.0 or newer. It's made for Bambu Lab printers with an AMS and tested on a P1S with a Mac. You don't need an account or a scale.
+You need [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) 2.5.0 or newer. It's made for Bambu Lab printers. See [which ones it works with](#works-with). You don't need an account or a scale.
+
+## Works with
+
+**Confirmed on a real printer**
+
+| Printer | AMS | Computer |
+|---|---|---|
+| Bambu Lab P1S | One AMS (first generation) | Mac |
+
+**Should work, not confirmed yet**
+
+| What | Why it should work |
+|---|---|
+| Bambu Lab P1P, P2S, X1, X1 Carbon, X1E, X2D, A1, A1 mini, A2L, H2S, H2D, H2D Pro and H2C | OrcaSlicer 2.5 sends prints to them the same way as to the P1S. A two-colour print sliced for each one gave the right weights. |
+| Two to four AMS units | Orca reports each unit and slot. This was tested with simulated printer data. |
+| AMS 2 Pro, AMS HT, AMS lite and the external spool | Orca lists their slots the same way. The AMS lite of the A2L is the least certain, because Orca handles it separately. |
+| Windows and Linux | The plugin has no Mac-only parts. The tab was opened in OrcaSlicer on Linux, but no print was sent from it. |
+
+**Can't count prints on its own**
+
+- **Printers of other brands.** OrcaSlicer 2.5 normally doesn't tell plugins when it sends them a print. The same goes for a Bambu Lab printer set to **Use 3rd-party print host**. You can still take the weight off by hand with **Log use**.
+- **Prints that OrcaSlicer didn't send**, such as those started on the printer, in Bambu Studio or in the Bambu Handy app.
+
+Does it work on yours? [Tell us in a short form](https://github.com/cooper645/spool-ledger/issues/new?template=works.yml), so it can move to the confirmed list. You need a free GitHub account, and anyone can read your answers.
 
 ## Set it up
 
@@ -108,7 +132,7 @@ Spool Ledger is free. If it saves you a failed print, you can [buy me a coffee](
 - **Stopped prints** are worked out from the G-code in the print file. When you send a print, the plugin adds up each filament layer by layer, the way Orca does, and uses the result only if it matches Orca's own totals. The layer the print stopped on comes from Orca's log, and the plugin counts half of that layer. This works for the last 10 prints, one plate at a time. Otherwise a percentage takes the same share off every colour.
 - **"Sent" is not "finished".** If a print stops while Orca is closed, it is corrected when Orca next connects to the printer, if the printer still reports it. Files stored on the printer without printing are listed but not taken off.
 
-**Tested so far:** two-filament tracking, choosing a spool, undo and swapping a spool on a P1S with a Mac. Saving a backup was tried in OrcaSlicer 2.5.3 on Linux. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Detecting a stopped print, the low-spool warning and more than one AMS have only been tested against a simulated Orca.
+**Tested so far:** two-filament tracking, choosing a spool, undo and swapping a spool on a P1S with a Mac. So were backup and restore. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Detecting a stopped print, the low-spool warning and more than one AMS have only been tested against a simulated Orca.
 
 ## Development
 
