@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.5.0"
+# version = "0.5.1"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -47,6 +47,7 @@ from datetime import datetime
 import orca
 
 DATA_FILE = "spool_ledger.json"
+ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
 FRESH_SECONDS = 600          # a job file older than this belongs to some earlier print
 FAILED_WINDOW = 3 * 86400    # how long a sent print may still be reported as failed
@@ -1377,6 +1378,21 @@ PAGE = r"""<!DOCTYPE html>
 # The plugin
 # ---------------------------------------------------------------------------------------------------
 
+# The tab's icon: two spools at an angle. Orca draws it 20 pixels high on a bar that is dark in both themes,
+# or green when the tab is open.
+ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="28" height="20" viewBox="0 0 28 20">
+<ellipse cx="23.2" cy="10" rx="3.4" ry="7.6" fill="#D5D8DA"/>
+<path d="M16.6,4.1H22.7A2.7,5.9,0,0,1,22.7,15.9H16.6Z" fill="#4DB5FF"/>
+<ellipse cx="16.6" cy="10" rx="3.4" ry="7.6" fill="#FFFFFF" stroke="#2D2D30" stroke-width="0.6"/>
+<ellipse cx="16.6" cy="10" rx="1.2" ry="2.7" fill="#A9B0B4"/>
+<ellipse cx="10.8" cy="10" rx="3.4" ry="7.6" fill="#D5D8DA"/>
+<path d="M4.2,4.1H10.3A2.7,5.9,0,0,1,10.3,15.9H4.2Z" fill="#FF8A1F"/>
+<ellipse cx="4.2" cy="10" rx="3.4" ry="7.6" fill="#FFFFFF" stroke="#2D2D30" stroke-width="0.6"/>
+<ellipse cx="4.2" cy="10" rx="1.2" ry="2.7" fill="#A9B0B4"/>
+</svg>
+"""
+
+
 class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
     def __init__(self):
         super().__init__()
@@ -1395,6 +1411,16 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
 
     def get_name(self):
         return "Spools"
+
+    def get_icon(self):
+        """Orca takes the icon as a file, so it is written next to the ledger."""
+        try:
+            path = os.path.join(orca.host.plugin.storage(), ICON_FILE)
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(ICON)
+            return path
+        except OSError:
+            return ""      # the tab works without one
 
     def get_ui(self):
         try:

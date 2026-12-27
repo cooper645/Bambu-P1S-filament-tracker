@@ -113,6 +113,13 @@ class Host:
             ACTIVE.pop()
             self.slicing = False
 
+    def call(self, name):
+        ACTIVE.append(self)
+        try:
+            return getattr(self.plugin, name)()
+        finally:
+            ACTIVE.pop()
+
     def page(self, **message):
         self.posted.clear()
         ACTIVE.append(self)
