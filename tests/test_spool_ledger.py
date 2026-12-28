@@ -483,7 +483,7 @@ class Ams(Case):
 
     def slots(self):
         state = self.state()
-        names = {s["id"]: s["name"] for s in state["spools"]}
+        names = {s["id"]: s["name"] + (f" ({s['roll']})" if s["roll"] else "") for s in state["spools"]}
         return {t["slot"]: (names.get(t["spool"]), t["says"]) for t in state["ams"]}
 
     def test_moving_a_spool_into_a_taken_slot_and_back(self):
@@ -526,6 +526,39 @@ class Ams(Case):
         self.report_ams(black)                                              # put back in: recognised again
         self.assertIsNotNone(self.slots()["A1"][0])
 
+    def test_material_and_colour_changed_on_the_device_page(self):
+        a2, black = ("A2", "PLA", "FFFFFFFF"), ("A1", "PETG", "161616FF")
+        self.report_ams(black, a2)
+        first, white = (s["id"] for s in self.track_all()["spools"])
+        blue = self.add("Blue PLA", "#0B6CC4", preset="", type="PLA", left=640)
+        self.send([(1, BLACK, 100)])
+
+        def check(slot, stock, weights):
+            self.assertEqual((self.slots()["A1"], self.stock()), (slot, stock))
+            self.assertEqual([self.left(s) for s in (first, white, blue)], weights)
+
+        self.report_ams(("A1", "PLA", "0B6CC4FF"), a2)      # to a filament in stock
+        check(("Blue PLA", ""), {"Black PETG": True, "White PLA": False, "Blue PLA": False}, [900, 1000, 640])
+        self.report_ams(("A1", "TPU", "F72323FF"), a2)      # to one that is not tracked: offered, and nothing is guessed
+        check((None, ""), {"Black PETG": True, "White PLA": False, "Blue PLA": True}, [900, 1000, 640])
+        tray = self.state()["ams"][0]
+        self.assertEqual((tray["name"], tray["empty"], tray["stock"]), ("Red TPU", False, []))
+        self.report_ams(("A1", "PLA", "161616FF"), a2)      # the same colour in another material is another filament
+        check((None, ""), {"Black PETG": True, "White PLA": False, "Blue PLA": True}, [900, 1000, 640])
+        self.report_ams(black, a2)                          # and back
+        check(("Black PETG", ""), {"Black PETG": False, "White PLA": False, "Blue PLA": True}, [900, 1000, 640])
+
+        self.host.page(do="put", id=blue, slot="A1")        # moved there by hand, before the printer knows
+        check(("Blue PLA", "Black PETG"), {"Black PETG": True, "White PLA": False, "Blue PLA": False}, [900, 1000, 640])
+        self.report_ams(("A1", "PLA", "0B6CC4FF"), a2)      # the printer is told
+        check(("Blue PLA", ""), {"Black PETG": True, "White PLA": False, "Blue PLA": False}, [900, 1000, 640])
+        self.report_ams(("A1", "TPU", "F72323FF"), a2)      # another filament ends the move
+        check((None, ""), {"Black PETG": True, "White PLA": False, "Blue PLA": True}, [900, 1000, 640])
+        self.report_ams(black, a2)
+        check(("Black PETG", ""), {"Black PETG": False, "White PLA": False, "Blue PLA": True}, [900, 1000, 640])
+        self.send([(1, BLACK, 100)])                        # and prints follow what is loaded now
+        check(("Black PETG", ""), {"Black PETG": False, "White PLA": False, "Blue PLA": True}, [800, 1000, 640])
+
     def edit(self, spool, **changes):
         now = next(s for s in self.state()["spools"] if s["id"] == spool)
         return self.host.page(do="edit_spool", id=spool, values={**now, "remaining": "", **changes})
@@ -554,16 +587,16 @@ class Ams(Case):
         self.edit(first, remaining=50)
         state = self.host.page(do="add_roll", id=first, remaining="1000")
         spare = state["spools"][1]
-        self.assertEqual((spare["name"], spare["color"], spare["type"], spare["remaining"]), ("Black PETG 2", BLACK, "PETG", 1000))
-        self.assertEqual(self.slots()["A1"], ("Black PETG", ""))
+        self.assertEqual((spare["name"], spare["color"], spare["type"], spare["remaining"]), ("Black PETG", BLACK, "PETG", 1000))
+        self.assertEqual(self.slots()["A1"], ("Black PETG (1)", ""))
         self.send([(1, BLACK, 50)])
-        self.assertEqual((self.left(first), self.slots()["A1"]), (0, ("Black PETG 2", "")))
+        self.assertEqual((self.left(first), self.slots()["A1"]), (0, ("Black PETG (2)", "")))
         self.send([(1, BLACK, 50)])
         self.assertEqual((self.left(first), self.left(spare["id"])), (0, 950))
         self.host.page(do="add_roll", id=spare["id"], remaining="900", slot="A1")
-        self.assertEqual(self.slots()["A1"], ("Black PETG 3", ""))
+        self.assertEqual(self.slots()["A1"], ("Black PETG (3)", ""))
         self.send([(1, BLACK, 900)])                        # also when the user put the empty one there
-        self.assertEqual(self.slots()["A1"], ("Black PETG 2", ""))
+        self.assertEqual(self.slots()["A1"], ("Black PETG (2)", ""))
         self.assertIn("is empty", self.host.page(do="put", id=first, slot="A1")["text"])
         self.assertEqual(self.host.page(do="add_roll", id=first, remaining="full")["type"], "error")
 
@@ -697,10 +730,54 @@ class Spools(Case):
         state = self.many(("SUNLU  PETG", "#161616", "1000", "3", "Black"), ("SUNLU PETG", "#6b7339", "605,5", 1, "Olive"),
                           ("Bambu Blue PLA Matte", "#0B6CC4", 640, "", "Blue"), ("Yellow PETG", "#FDF12B", 880, 1, "", "PETG"))
         self.assertEqual([(s["name"], s["type"], s["remaining"]) for s in state["spools"]],
-                         [("SUNLU PETG Black", "PETG", 1000), ("SUNLU PETG Black 2", "PETG", 1000), ("SUNLU PETG Black 3", "PETG", 1000), ("SUNLU PETG Olive", "PETG", 605.5), ("Bambu Blue PLA Matte", "PLA", 640), ("Yellow PETG", "PETG", 880)])
+                         [("SUNLU PETG Black", "PETG", 1000), ("SUNLU PETG Black", "PETG", 1000), ("SUNLU PETG Black", "PETG", 1000), ("SUNLU PETG Olive", "PETG", 605.5), ("Bambu Blue PLA Matte", "PLA", 640), ("Yellow PETG", "PETG", 880)])
         self.assertEqual(len({s["id"] for s in state["spools"]}), 6)
         self.send([(1, BLACK, 10)])                         # found by material and colour
         self.assertEqual(sum(s["remaining"] for s in self.state()["spools"]), 5115.5)
+
+    def test_several_rolls_at_once(self):
+        first = self.add("Matte", left=0)
+        self.assertEqual(self.state()["spools"][0]["roll"], 0)
+        state = self.host.page(do="add_roll", id=first, remaining="900", count="3")
+        self.assertEqual([(s["name"], s["remaining"], s["roll"]) for s in state["spools"]], [("Matte", 0, 1), ("Matte", 900, 2), ("Matte", 900, 3), ("Matte", 900, 4)])
+        for count in ("0", "51", "1.5", "two"):
+            self.assertEqual(self.host.page(do="add_roll", id=first, remaining="900", count=count)["type"], "error")
+        rolls = [s["id"] for s in state["spools"]]
+        self.assertEqual([s["roll"] for s in self.host.page(do="retire", id=first, value=True)["spools"]], [1, 2, 3, 4])      # numbers stay put
+        for spool in rolls[1:3]:
+            state = self.host.page(do="retire", id=spool, value=True)
+        self.assertEqual([s["roll"] for s in state["spools"]], [1, 2, 3, 0])                       # the last one left is just "Matte"
+
+    def test_a_name_is_numbered_only_for_another_colour(self):
+        state = self.many(("SUNLU PETG", "#3E9B35", 1000, 2, "Green"), ("SUNLU PETG", "#2E8B25", 1000, 2, "Green"))
+        self.assertEqual([s["name"] for s in state["spools"]], ["SUNLU PETG Green"] * 2 + ["SUNLU PETG Green 2"] * 2)
+        self.assertEqual([s["roll"] for s in state["spools"]], [1, 2, 1, 2])
+
+    def test_numbers_from_older_versions_go_once(self):
+        for name, color in (("Matte 2", BLACK), ("Matte 3", BLACK), ("Mine 1", RED), ("Mine 2", RED), ("PLA 2", "#FFFFFF")):
+            self.add(name, color)
+        path = self.storage / "spool_ledger.json"
+        old = json.loads(path.read_text())
+        del old["numbered"], old["sort"]
+        path.write_text(json.dumps(old))
+        self.host = Host(self.storage)
+        plain = ["Matte", "Matte", "Mine 1", "Mine 2", "PLA 2"]
+        self.assertEqual([s["name"] for s in self.state()["spools"]], plain)
+        state = self.host.page(do="restore", text=json.dumps({"backup": "Spool Ledger", "saved_at": 1, **old}))
+        self.assertEqual([s["name"] for s in state["spools"]], plain)
+        self.host.page(do="edit_spool", id=state["spools"][1]["id"], values={**state["spools"][1], "name": "Matte 7", "remaining": ""})
+        self.host = Host(self.storage)                      # a number typed after that is the user's own
+        self.assertEqual(self.state()["spools"][1]["name"], "Matte 7")
+
+    def test_the_order_is_kept(self):
+        self.assertEqual(self.state()["sort"], "name")
+        self.assertEqual(self.host.page(do="sort", value="color")["sort"], "color")
+        self.assertEqual(self.host.page(do="sort", value="size")["type"], "error")
+        self.assertEqual(Host(self.storage).page(do="ready")["sort"], "color")
+        order = self.host.module.color_order
+        rainbow = ["#D32F2F", "#D81B2C", "#FF7A1A", "#FDD835", "#3E9B35", "#0B6CC4", "#7B3FBF", "#FFFFFF", "#8E9089", "#161616", ""]
+        self.assertEqual(sorted(rainbow[2:], key=order), rainbow[2:])
+        self.assertLess(max(map(order, rainbow[:2])), order("#FF7A1A"))
 
     def test_several_spools_are_added_together_or_not_at_all(self):
         good = ("SUNLU PETG", BLACK, 1000)
@@ -726,13 +803,14 @@ class Backup(Case):
 
     def test_a_backup_brings_everything_back(self):
         self.host.page(do="theme", value="dark")
+        self.host.page(do="sort", value="left")
         text, before = self.text(), self.host.page(do="ready")
         self.host.page(do="edit_spool", id=self.ids[0], values={"name": "Changed", "remaining": 1})
         preview = self.host.page(do="restore_preview", text=text)
         self.assertEqual((preview["type"], preview["holds"], preview["now"]), ("backup", "2 spools and 1 print", "2 spools and 1 print"))
         self.assertIn("Changed", self.weights())      # looking at a backup changes nothing
         after = self.host.page(do="restore", text=text)
-        for key in ("spools", "jobs", "low_g", "theme"):
+        for key in ("spools", "jobs", "low_g", "theme", "sort"):
             self.assertEqual(after[key], before[key])
         self.assertTrue(after["replaced"])
         self.assertIn("Changed", (self.storage / "spool_ledger.json.before-restore").read_text())
