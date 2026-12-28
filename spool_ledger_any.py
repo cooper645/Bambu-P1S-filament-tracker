@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "1.1.0"
+# version = "1.1.1"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -55,7 +55,7 @@ from datetime import datetime, timezone
 
 import orca
 
-VERSION = "1.1.0"            # the same as in the header above
+VERSION = "1.1.1"            # the same as in the header above
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
@@ -103,10 +103,24 @@ def is_type(item, kind):
     return bool(kind) and kind.casefold() in norm_preset(item["preset"]).split()
 
 
+MATERIAL = re.compile(r"(?<![A-Z])(PLA|PETG|ABS|ASA|TPU|PCTG|PC|PA\d*|PVA|HIPS|PET|PP)(-[CG]F)?(?![A-Z])")
+
+
 def preset_type(preset):
     """The material named in a preset, such as 'PETG' for 'SUNLU PETG @BBL P1S', or ''."""
-    match = re.search(r"(?<![A-Z])(PLA|PETG|ABS|ASA|TPU|PCTG|PC|PA|PVA|HIPS|PET|PP)(-[CG]F)?(?![A-Z])", preset.upper())
+    match = MATERIAL.search(preset.upper())
     return match.group(0) if match else ""
+
+
+def family(kind):
+    """'PLA' for 'PLA-S' and 'PLA-CF', and 'PA' for 'PA6-CF'."""
+    return re.match(r"[A-Z]*", kind.upper()).group(0)
+
+
+def fits_preset(kind, preset):
+    """False if the preset names a material and it is another one than `kind`. 'PLA-S' does fit 'Support For PLA'."""
+    named = {family(match.group(0)) for match in MATERIAL.finditer(preset.split(" @")[0].upper())}
+    return not named or not kind or family(kind) in named
 
 
 def color_name(color):
@@ -563,7 +577,17 @@ class Ledger:
             spool.setdefault("type", "")
         if data.get("numbered", True):
             Ledger._drop_numbers(data["spools"])
+        Ledger._correct_types(data["spools"], data["jobs"])
         return {**Ledger._empty(), **data, "numbered": False}
+
+    @staticmethod
+    def _correct_types(spools, jobs):
+        """Until 1.1.0 a spool could keep the material it had before its preset was changed. The preset is right."""
+        printed = {(norm_preset(line.get("preset")), family(line.get("type") or "")) for job in jobs for line in job.get("lines", [])}
+        for spool in spools:
+            # Orca itself may have said that a preset is of another material than its name suggests.
+            if not fits_preset(spool["type"], spool["preset"]) and (norm_preset(spool["preset"]), family(spool["type"])) not in printed:
+                spool["type"] = preset_type(spool["preset"])
 
     @staticmethod
     def _drop_numbers(spools):
@@ -772,7 +796,8 @@ class Ledger:
         """Fill in what the user never had to type: the preset and colour, from the first print."""
         if line["spool"]:
             spool = self.spool(line["spool"])
-            for key in ("preset", "color", "type"):
+            other = spool["type"] and line.get("type") and family(spool["type"]) != family(line["type"])
+            for key in ("color",) if other else ("preset", "color", "type"):      # sliced as another material: not its preset
                 spool[key] = spool[key] or line.get(key, "")
 
     def _waiting_lines(self):
@@ -879,10 +904,13 @@ class Ledger:
             spools, now = [], time.time()
             for values in rows:
                 fields = self._spool_fields(values)
+                kind = str(values.get("type") or "")[:40]
+                if not values.get("sliced") and not fits_preset(kind, fields["preset"]):      # the preset was changed after picking a slot
+                    kind = preset_type(fields["preset"])
                 left = values.get("remaining")
                 base = fields["full_g"] if left in (None, "") else to_grams(left, "Weight left")
                 fields["full_g"] = max(fields["full_g"], base)
-                spools.append({"id": new_id(), **fields, "type": str(values.get("type") or "")[:40],
+                spools.append({"id": new_id(), **fields, "type": kind,
                                "base_g": base, "base_at": now, "created_at": now, "retired": False, "in_use": False})
             self.data["spools"].extend(spools)
             for spool, values in zip(spools, rows):
@@ -1186,7 +1214,7 @@ class Ledger:
             if line.get("spool"):
                 raise UserError("That print already has a spool.")
             spool = self.add_spools([{"name": spool_name(line), "preset": line["preset"], "color": line["color"],
-                                      "type": line["type"], "remaining": grams}])[0]
+                                      "type": line["type"], "remaining": grams, "sliced": True}])[0]
             self.assign(job_id, index, spool["id"])
 
     def ignore(self, job_id, index):
@@ -1295,6 +1323,7 @@ def read_backup(text):
                 "spools": [_backup_spool(spool) for spool in raw["spools"]], "jobs": [_backup_job(job) for job in raw["jobs"]]}
         if raw.get("numbered", True):
             Ledger._drop_numbers(data["spools"])
+        Ledger._correct_types(data["spools"], data["jobs"])
         known = {spool["id"] for spool in data["spools"]}
         if len(known) != len(data["spools"]) or len({job["id"] for job in data["jobs"]}) != len(data["jobs"]) \
                 or any(line["spool"] not in known | {None} for job in data["jobs"] for line in job["lines"]):
