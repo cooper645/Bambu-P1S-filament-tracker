@@ -58,12 +58,15 @@ After slicing, the line at the top of the tab says whether you have enough. If a
 |---|---|
 | Loaded a different filament or colour | **Track it** next to the slot. If you already track that spool, it is usually recognised. If not, press **It was in stock** and pick it. |
 | Loaded a new spool of the same filament and colour | **Edit** under the slot, then **New spool** |
-| Went back to an older spool of the same filament and colour | Open its line under **In stock** and press **Use this one** |
+| Loaded a spool you have in stock | **Move to AMS** next to it, then the slot |
+| Took a spool out | **Move to stock** under its slot |
 | Finished a spool | **Edit**, then **Spool is finished** |
 
 If the slot shows as empty, set its filament on the Device page first. Printers can't recognise most other brands on their own.
 
-A spool you take out moves to **In stock** and keeps its weight. To add a spool you haven't loaded yet, press **Add spool**. It's easier to wait until you load it, because then the material and colour are filled in for you.
+The two **Move** buttons only change Spool Ledger, not the printer. If you load a different filament, set it on the Device page too. Until you do, the slot shows what the printer still says.
+
+A spool in stock keeps its weight. To add a spool you haven't loaded yet, press **Add spool**. It's easier to wait until you load it, because then the material and colour are filled in for you.
 
 ### When a print goes wrong
 
@@ -106,7 +109,7 @@ Orca doesn't tell the plugin about those. Add the weight under **Settings and to
 Plugins can't see that choice. Press **Wrong spool?** on that print.
 
 **I have two identical spools.**
-Orca can't tell them apart. Prints use the one you used last until it is empty, then the other. **Use this one** switches.
+Orca can't tell them apart. Prints use the one you used last until it is empty, then the other. To switch, press **Move to AMS** next to the other one. Without an AMS, press **Use this one**.
 
 **Can I bring my weights over from Filament Inventory?**
 Yes, with **Settings and tools > Import** and its JSON export. Do that before **Track all**, so no spool is added twice.

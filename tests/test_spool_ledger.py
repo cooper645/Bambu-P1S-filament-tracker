@@ -474,12 +474,74 @@ class Ams(Case):
         self.add("White", "#FFFFFF", preset="Bambu PLA Basic @BBL X1C")
         self.report_ams(("A1", "PETG", "F72323FF"))
         self.assertEqual(self.state()["ams"][0]["stock"], [shelf])
-        state = self.host.page(do="from_stock", id=shelf, slot="A1")
+        state = self.host.page(do="put", id=shelf, slot="A1")
         self.assertEqual((state["ams"][0]["spool"], len(state["spools"])), (shelf, 2))
         self.send([(3, "#AA0000", 10)])                      # the project still has the old colour
         self.send([(3, RED, 10)])
         self.assertEqual(self.left(shelf), 380)
-        self.assertEqual(self.host.page(do="from_stock", id=shelf, slot="A4")["type"], "error")
+        self.assertEqual(self.host.page(do="put", id=shelf, slot="A4")["type"], "error")
+
+    def slots(self):
+        state = self.state()
+        names = {s["id"]: s["name"] for s in state["spools"]}
+        return {t["slot"]: (names.get(t["spool"]), t["says"]) for t in state["ams"]}
+
+    def test_moving_a_spool_into_a_taken_slot_and_back(self):
+        black, yellow = ("A1", "PETG", "161616FF"), ("A2", "PETG", "FDF12BFF")
+        self.report_ams(black, yellow)
+        first, second = (s["id"] for s in self.track_all()["spools"])
+        blue = self.add("Blue PETG", "#0B6CC4", left=640)
+        self.host.page(do="put", id=blue, slot="A2")
+        self.assertEqual(self.slots(), {"A1": ("Black PETG", ""), "A2": ("Blue PETG", "Yellow PETG")})
+        self.assertEqual(self.stock(), {"Black PETG": False, "Yellow PETG": True, "Blue PETG": False})
+        self.assertEqual([s["color"] for s in self.state()["spools"]], [BLACK, "#FDF12B", "#0B6CC4"])
+        self.send([(2, "#FDF12B", 40)])                                     # the printer's old name for it
+        self.assertEqual((self.left(blue), self.left(second)), (600, 1000))
+        self.report_ams(black, ("A2", "", ""))                              # the swap itself
+        self.assertEqual(self.slots()["A2"], ("Blue PETG", "empty"))
+        self.report_ams(black, ("A2", "PETG", "0A6CC0FF"))                   # then set on the Device page
+        self.assertEqual(self.slots()["A2"], ("Blue PETG", ""))
+        self.send([(2, "#0A6CC0", 40)])
+        self.assertEqual((self.left(blue), self.left(second)), (560, 1000))
+        self.report_ams(black, yellow)                                      # a real swap is still noticed
+        self.assertEqual(self.slots()["A2"], ("Yellow PETG", ""))
+        self.assertEqual(self.left(first), 1000)
+
+    def test_moving_a_spool_to_stock(self):
+        black = ("A1", "PETG", "161616FF")
+        self.report_ams(black)
+        self.track_all()
+        spool = self.add("Black refill", preset="", type="PETG", left=500)
+        self.host.page(do="take_out", slot="A1")
+        self.assertEqual(self.slots()["A1"], (None, "Black PETG"))          # nor does its twin take the slot
+        self.assertEqual(self.state()["ams"][0]["empty"], True)
+        self.assertEqual(set(self.stock().values()), {True})
+        self.host.page(do="put", id=spool, slot="A1")
+        self.assertEqual(self.slots()["A1"], ("Black refill", ""))
+        self.send([(1, BLACK, 100)])
+        self.assertEqual(self.left(spool), 400)
+        self.host.page(do="take_out", slot="A1")
+        self.report_ams(("A1", "", ""))
+        self.assertEqual(self.slots()["A1"], (None, ""))
+        self.report_ams(black)                                              # put back in: recognised again
+        self.assertIsNotNone(self.slots()["A1"][0])
+
+    def test_a_moved_spool_can_be_finished_or_deleted(self):
+        self.report_ams(("A1", "PETG", "161616FF"), ("A2", "", ""))
+        for step in ({"do": "retire", "value": True}, {"do": "delete_spool"}):
+            blue = self.add("Blue", "#0B6CC4", preset="", type="PLA")
+            self.host.page(do="put", id=blue, slot="A2")
+            self.assertEqual(self.slots()["A2"], ("Blue", "empty"))
+            self.assertEqual(self.host.page(id=blue, **step)["type"], "state")
+            self.assertEqual(self.slots()["A2"], (None, ""))
+        self.assertEqual(self.host.page(do="put", id=blue, slot="A2")["type"], "error")
+
+    def test_moves_survive_a_restart(self):
+        self.report_ams(("A1", "PETG", "161616FF"))
+        self.track_all()
+        blue = self.add("Blue", "#0B6CC4", preset="", type="PLA")
+        self.host.page(do="put", id=blue, slot="A1")
+        self.assertEqual(json.loads((self.storage / "spool_ledger.json").read_text())["slots"]["A1"]["spool"], blue)
 
     def test_import_recognises_a_spool_added_from_the_ams(self):
         self.report_ams(*self.LOADED)
