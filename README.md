@@ -94,6 +94,39 @@ Find it under **Prints** and press its line to open it. Then:
 
 If a print's colour doesn't clearly match one of your spools, nothing is taken off yet. The tab asks, for example, "Was this SUNLU PETG your Yellow PETG?" Press **Yes, use it**, or pick another spool. It remembers your answer.
 
+## See your spools on your phone
+
+This is optional. If you use [Home Assistant](https://www.home-assistant.io), Spool Ledger can show your spools there: grams left, colour, material, and the AMS slot or "In stock". You can look at them in the Home Assistant app, but you only change them in OrcaSlicer.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/home-assistant-dark.png">
+  <img alt="A list of spools with their colour, weight and slot in the Home Assistant app" src="docs/home-assistant.png" width="320">
+</picture>
+
+1. **In Home Assistant,** install the **Mosquitto broker** app and add the **MQTT** integration, if you don't have them yet.
+2. **Make a login.** In that app's **Configuration**, add a username and password under **Logins**, just for Spool Ledger. Then restart the app.
+3. **In the Spools tab,** open **Settings and tools** and press **Connect** next to **Home Assistant**. Enter the address of your Home Assistant, such as 192.168.1.20, and that login. OrcaSlicer asks once if the plugin may connect to that address. Press **Yes**.
+
+Your spools are now under **Settings > Devices & services > MQTT**, in a device called **Spool Ledger**. For the list in the picture, add a **Markdown** card to a dashboard and paste this. New spools show up in it by themselves.
+
+```
+| | Spool | Left | Where |
+|---|:---|---:|:---|
+{%- for s in state_attr('sensor.spool_ledger_filament_left', 'spools') | default([], true) | sort(attribute='place') %}
+| {% if s.shade == 'Black' %}⚫{% elif s.shade == 'White' %}⚪{% else %}<font color="{{ s.color or 'grey' }}">⬤</font>{% endif %} | {{ s.name }} | {{ s.left | round }}&nbsp;g | {{ s.place | replace(' ', '&nbsp;') }} |
+{%- endfor %}
+```
+
+For a message on your phone, make an automation that starts when **Spool Ledger Running low** goes up. That sensor counts the spools below your limit, and its `spools` attribute names them.
+
+- **When it updates:** each time a weight, a spool or a slot changes in OrcaSlicer. With your computer off you see the last figures, and **Last change** says how old they are.
+- **Away from home:** this works if you can already open your Home Assistant from outside.
+- **After an update of the plugin,** OrcaSlicer may ask again if it may connect.
+- **If Home Assistant can't be reached,** tracking goes on, and the new figures are sent later. OrcaSlicer can pause for a moment while the plugin tries.
+- **More than one computer:** connect only one of them. Home Assistant shows the spools of the copy that connected last.
+
+**Disconnect** removes the spools from Home Assistant again.
+
 ## Questions
 
 **I have more than one AMS.**
@@ -123,8 +156,11 @@ Orca can't tell them apart. Prints use the one you used last until it is empty, 
 **How do I back up my spools, or move to another computer?**
 Press **Settings and tools > Save a backup**. Orca asks whether the plugin may write that one file, so press **Yes**. The file goes to your Downloads folder. On the other computer, press **Restore** and choose it. Do the same if you installed the file by hand and now want the copy from the Plugin Hub, because Orca keeps their data apart. A backup replaces the spools and prints that are there, after showing you what is in it, and you can undo that until you close Orca.
 
+**I installed it a second way and see old spools.**
+OrcaSlicer keeps the spools of the Plugin Hub copy and of a copy installed by hand apart, also after you remove one. If the other copy has newer spools, the tab says so and offers to use them. Nothing is replaced until you choose. A normal update keeps your spools.
+
 **Is my data private?**
-Yes. Everything is saved on your computer, and the plugin never connects to the internet or your printer. A backup holds your print names, so think before you share one.
+Yes. Everything is saved on your computer, and the plugin never connects to your printer or to a service on the internet. Only if you connect Home Assistant, your spools go straight to the address you entered. Your prints are not sent. The connection is not encrypted, so use it on your own network. The login is kept unencrypted in a file of its own in OrcaSlicer's data folder, and it is never part of a backup. A backup holds your print names, so think before you share one.
 
 **It still doesn't work.**
 [Report a problem](https://github.com/cooper645/spool-ledger/issues/new?template=problem.yml) and say what the top of the tab says. Please don't attach Orca's log files or a backup, because they can hold details about your printer and prints.
@@ -139,9 +175,10 @@ Spool Ledger is free. If it saves you a failed print, you can [buy me a coffee](
 - **Spools** are matched by filament preset and colour. A slightly different shade still counts if only one spool fits. A spool added from the AMS gets its preset from the first print that fits.
 - **The AMS list** comes from Orca's own log, because OrcaSlicer 2.5 has no way for a plugin to ask for it. The plugin uses only the slot, material and colour. If an Orca update changes the log, the list goes away, the tab offers the filaments of your open project instead, and tracking keeps working.
 - **Stopped prints** are worked out from the G-code in the print file. When you send a print, the plugin adds up each filament layer by layer, the way Orca does, and uses the result only if it matches Orca's own totals. The layer the print stopped on comes from Orca's log, and the plugin counts half of that layer. This works for the last 10 prints, one plate at a time. Otherwise a percentage takes the same share off every colour.
+- **Home Assistant** gets the figures over MQTT, with its usual discovery messages. The broker keeps them, so they survive a restart of Home Assistant. The plugin only connects when a figure changed.
 - **"Sent" is not "finished".** If a print stops while Orca is closed, it is corrected when Orca next connects to the printer, if the printer still reports it. Files stored on the printer without printing are listed but not taken off.
 
-**Tested so far:** two-filament tracking, choosing a spool, undo, swapping a spool and a stopped two-colour print on a P1S with a Mac. So were the low-spool warning, backup and restore. The stopped print was found on the layer the printer showed, and each colour was charged within 0.02 g of what a repeat of that slice says. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Moving spools with the buttons and more than one AMS have only been tested against a simulated Orca.
+**Tested so far:** two-filament tracking, choosing a spool, undo, swapping a spool and a stopped two-colour print on a P1S with a Mac. So were the low-spool warning, backup and restore. The stopped print was found on the layer the printer showed, and each colour was charged within 0.02 g of what a repeat of that slice says. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Moving spools with the buttons and more than one AMS have only been tested against a simulated Orca. The Home Assistant connection was tested with OrcaSlicer 2.5.3 on Linux, Mosquitto 2.1 and Home Assistant 2026.12.
 
 ## Development
 

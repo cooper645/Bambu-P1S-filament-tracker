@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "1.0.0"
+# version = "1.1.0"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -27,15 +27,21 @@ What Orca does not expose
     whenever the printer reports, so read_ams() takes them from there. If that ever stops, only the list
     of AMS filaments disappears; tracking does not depend on it.
 
+What leaves this computer
+    Nothing, unless the user connects Home Assistant. Then the spools, and no prints, go straight to the MQTT
+    broker the user entered. See the class HomeAssistant.
+
 Locking rule: never call orca.host.ui while holding Ledger.lock. A worker thread that waits for the UI
 thread while the UI thread waits for the lock would hang the app.
 """
 import colorsys
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -44,11 +50,12 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timezone
 
 import orca
 
-VERSION = "1.0.0"            # the same as in the header above
+VERSION = "1.1.0"            # the same as in the header above
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
@@ -59,6 +66,10 @@ NEAR_COLOR = 48              # RGB distance at which two colours still count as 
 LOG_TAILS = (1 << 20, 1 << 24)  # how much of the end of Orca's log to search, then to retry with
 PROFILES_KEPT = 10           # how many of the newest prints can still be charged by layer
 GCODE_CHUNK = 1 << 23
+HA_FILE = "home_assistant.json"
+HA_TOPICS = ("homeassistant/sensor/spool_ledger/+/config", "spool_ledger/+")
+HA_TIMEOUT = 2               # seconds Orca may wait for Home Assistant
+HA_PAUSE = 600               # seconds until the next try when it does not answer
 LOG_TOO_LOW = "Your AMS can't be shown yet because Orca's log level is too low. In Orca, open Help > " \
               "Troubleshoot Center and set Log level to info. The list appears here within a few seconds."
 GCODE_EDGE = 1024 * 1024     # the config is at one end of a G-code file and the totals at the other
@@ -529,6 +540,7 @@ class Ledger:
         self.replaced = None      # what a restored backup took the place of, until Orca closes
         self.trays = []           # the slots as the printer last reported them
         self.data = self._load()
+        self.newer = self._find_newer_copy()      # (path, when it last changed, what is in it), until the user decides
 
     # -- storage --------------------------------------------------------------------------------
 
@@ -592,6 +604,32 @@ class Ledger:
                 pass
         return self._empty()
 
+    @staticmethod
+    def _last_change(data):
+        return max([job["at"] for job in data["jobs"]] + [max(s["base_at"], s["created_at"]) for s in data["spools"]], default=0)
+
+    def _find_newer_copy(self):
+        """Orca keeps the data of a removed plugin. So a copy that is installed again finds its own old spools, while the
+        ones in use are with the other copy. Only the user knows which are right."""
+        path = self._find_other_copy()
+        try:
+            data = self._read(path) if path else None
+            if data and data["spools"] and self._last_change(data) > self._last_change(self.data) + 1:
+                return path, self._last_change(data), contents(data)
+        except (OSError, ValueError, KeyError, TypeError, UserError):
+            pass
+        return None
+
+    def take_newer(self, take):
+        with self.lock:
+            if not self.newer:
+                raise UserError("There is no other copy to choose from.")
+            if take:
+                data = self._read(self.newer[0])
+                self._replace(data, self.data)
+                self.notice = f"The spools from the other copy are here now: {contents(data)}. Keep only one copy active, or prints are tracked twice."
+            self.newer = None
+
     def _find_other_copy(self):
         """Orca stores data per install, so moving from a local file to the plugin hub starts empty."""
         head = os.path.dirname(self.path)
@@ -637,7 +675,7 @@ class Ledger:
             if not self.replaced:
                 raise UserError("There is no restored backup to undo.")
             self._replace(self.replaced, None)
-            self.notice = "The spools you had before the backup are back."
+            self.notice = "The spools you had before are back."
 
     def _replace(self, data, replaced):
         old, self.data = self.data, data
@@ -1227,7 +1265,7 @@ class Ledger:
                                "current": len(twins) > 1 and self._current(twins) == spool["id"]})
             return {"spools": spools, "waiting": self.waiting(),
                     "jobs": jobs, "low_g": self.data["low_g"], "theme": self.data["theme"], "sort": self.data["sort"], "path": self.path, "notice": self.notice,
-                    "replaced": bool(self.replaced)}
+                    "replaced": bool(self.replaced), "newer": self.newer and {"at": self.newer[1], "holds": self.newer[2]}}
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1310,6 +1348,260 @@ def _backup_job(raw):
 
 
 # ---------------------------------------------------------------------------------------------------
+# Home Assistant
+# ---------------------------------------------------------------------------------------------------
+
+def _mqtt_text(value):
+    data = value.encode()
+    return struct.pack("!H", len(data)) + data
+
+
+def _mqtt_packet(kind, body):
+    size, length = len(body), b""
+    while True:
+        size, digit = size >> 7, size & 127
+        length += bytes([digit | 128 if size else digit])
+        if not size:
+            return bytes([kind]) + length + body
+
+
+def _mqtt_read(stream):
+    """(kind, body) of the next packet from the broker."""
+    head = stream.read(1)
+    size = shift = 0
+    while head:
+        digit = stream.read(1)
+        if not digit:
+            break
+        size |= (digit[0] & 127) << shift
+        shift += 7
+        if digit[0] < 128:
+            body = stream.read(size)
+            if len(body) == size:
+                return head[0] & 0xF0, body
+            break
+        if shift > 21:
+            break
+    raise ConnectionError("the connection was closed")
+
+
+def mqtt_publish(host, port, user, password, messages, only=()):
+    """Hand {topic: text} to an MQTT 3.1.1 broker, which keeps them. Returns once it has confirmed every one.
+
+    `only` lists patterns of topics. Whatever the broker still keeps under them that is not in `messages` is removed.
+    """
+    # Orca asks the user about every way out. An HTTPConnection is one question that names the host, also for a host
+    # name, where a plain socket is several. Only its connection is used.
+    link = http.client.HTTPConnection(host, port, timeout=HA_TIMEOUT)
+    try:
+        link.connect()
+        stream = link.sock.makefile("rb")
+        flags = 2 | (0x80 if user else 0) | (0x40 if user and password else 0)
+        link.sock.sendall(_mqtt_packet(0x10, _mqtt_text("MQTT") + bytes([4, flags]) + struct.pack("!H", 60)
+                                       + _mqtt_text("spool-ledger-" + new_id()[:8])
+                                       + (_mqtt_text(user) if user else b"") + (_mqtt_text(password) if user and password else b"")))
+        kind, body = _mqtt_read(stream)
+        if kind != 0x20 or len(body) != 2:
+            raise ConnectionError("it did not answer like an MQTT broker")
+        if body[1]:
+            raise UserError("Home Assistant did not accept that username and password." if body[1] in (4, 5)
+                            else f"The MQTT broker refused the connection (code {body[1]}).")
+        if only:
+            link.sock.sendall(_mqtt_packet(0x82, b"\0\1" + b"".join(_mqtt_text(topic) + b"\0" for topic in only)) + _mqtt_packet(0xC0, b""))
+            kept = []
+            while kind != 0xD0:      # the answer to the ping comes after what the broker keeps
+                kind, body = _mqtt_read(stream)
+                if kind == 0x30:
+                    kept.append(body[2:2 + int.from_bytes(body[:2], "big")].decode())
+            link.sock.sendall(_mqtt_packet(0xA2, b"\0\2" + b"".join(map(_mqtt_text, only))))
+            messages = {**{topic: "" for topic in _settings_first(kept) if topic not in messages}, **messages}
+        waiting = set()
+        for number, (topic, text) in enumerate(messages.items(), 1):
+            link.sock.sendall(_mqtt_packet(0x33, _mqtt_text(topic) + struct.pack("!H", number) + text.encode()))      # confirmed and kept
+            waiting.add(struct.pack("!H", number))
+        while waiting:
+            kind, body = _mqtt_read(stream)
+            if kind == 0x40:
+                waiting.discard(body[:2])
+        link.sock.sendall(_mqtt_packet(0xE0, b""))
+    finally:
+        link.close()
+
+
+def _settings_first(topics):
+    """An empty text removes a sensor. Its settings go before its figures, so that it never shows as unknown."""
+    return sorted(topics, key=lambda topic: not topic.endswith("/config"))
+
+
+def ha_messages(spools, low_g, slots, now):
+    """{topic: text} that makes Home Assistant show the spools. `slots` is {spool id: slot}, or None if not known."""
+    messages, rows, low = {}, [], []
+
+    def sensor(key, name, topic, template, **more):
+        messages[f"homeassistant/sensor/spool_ledger/{key}/config"] = json.dumps({
+            "name": name, "unique_id": f"spool_ledger_{key}", "state_topic": topic, "value_template": template,
+            "device": {"identifiers": ["spool_ledger"], "name": "Spool Ledger", "manufacturer": "cooper645", "model": "OrcaSlicer plugin"},
+            "origin": {"name": "Spool Ledger", "sw_version": VERSION}, **more}, ensure_ascii=False)
+
+    for spool in sorted((s for s in spools if not s["retired"]), key=lambda s: (s["name"].casefold(), s["roll"])):
+        left, slot = spool["remaining"], slots.get(spool["id"], "")
+        name = spool["name"] + (f" (spool {spool['roll']})" if spool["roll"] else "")
+        status = "Check weight" if left < 0 else "Running low" if left < low_g else "OK"
+        if status != "OK":
+            low.append(name)
+        row = {"name": name, "left": left, "place": slot or "In stock", "material": spool["kind"], "color": spool["color"], "shade": spool["shade"]}
+        rows.append(row)
+        topic = f"spool_ledger/{spool['id']}"
+        sensor(spool["id"], name, topic, "{{ value_json.left }}", json_attributes_topic=topic,
+               json_attributes_template="{{ {'place': value_json.place, 'material': value_json.material, 'color': value_json.color, "
+                                        "'shade': value_json.shade, 'full': value_json.full, 'status': value_json.status} | tojson }}",
+               unit_of_measurement="g", device_class="weight", state_class="measurement", suggested_display_precision=0, icon="mdi:printer-3d-nozzle")
+        messages[topic] = json.dumps({**row, "full": spool["full_g"], "status": status}, ensure_ascii=False)
+    every, only = "spool_ledger/all", "{{ {'%s': value_json.%s} | tojson }}"
+    sensor("total", "Filament left", every, "{{ value_json.total }}", json_attributes_topic=every, json_attributes_template=only % ("spools", "spools"),
+           unit_of_measurement="g", device_class="weight", state_class="measurement", suggested_display_precision=0, icon="mdi:weight-gram")
+    sensor("low", "Running low", every, "{{ value_json.low | count }}", json_attributes_topic=every, json_attributes_template=only % ("spools", "low"),
+           state_class="measurement", icon="mdi:alert-circle-outline")
+    sensor("changed", "Last change", "spool_ledger/changed", "{{ value }}", device_class="timestamp", entity_category="diagnostic")
+    messages[every] = json.dumps({"total": round(sum(max(0, row["left"]) for row in rows), 2), "low": low, "spools": rows}, ensure_ascii=False)
+    messages["spool_ledger/changed"] = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")
+    return messages
+
+
+class HomeAssistant:
+    """Optional: sends the spools to the user's own Home Assistant, through its MQTT broker.
+
+    The broker keeps the last figures, so they are there with this computer off and after Home Assistant restarts.
+    The login has a file of its own, which is never part of a backup and never sent to the page.
+
+    It sends on the thread that changed something, because Orca would ask the user once more for a thread. It only connects
+    when a figure changed, gives up after HA_TIMEOUT seconds and then waits HA_PAUSE seconds before it tries again.
+    """
+
+    def __init__(self, folder):
+        self.path = os.path.join(folder, HA_FILE)
+        self.busy = threading.Lock()      # Orca's question lets other events in on the same thread
+        self.problem = ""
+        self.paused_until = 0.0
+        self.saved = None                 # {host, port, user, password, sent: {topic: digest}, slots, at}
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                saved = json.load(handle)
+            if isinstance(saved, dict) and all(key in saved for key in ("host", "port", "user", "password", "sent", "slots", "at")):
+                self.saved = saved
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as error:
+            print(f"Spool Ledger: could not read the Home Assistant settings: {error}")
+
+    def view(self):
+        """What the page may know. Whether there is a password, but not which."""
+        saved = self.saved
+        return {"on": bool(saved), "problem": self.problem,
+                **({"host": saved["host"], "port": saved["port"], "user": saved["user"], "password": bool(saved["password"]), "at": saved["at"]} if saved else {})}
+
+    def _save(self, saved):
+        temp = self.path + ".tmp"
+        with open(temp, "w", encoding="utf-8") as handle:
+            os.chmod(temp, 0o600)      # before the password is in it
+            json.dump(saved, handle, ensure_ascii=False)
+        os.replace(temp, self.path)
+        self.saved = saved
+
+    def connect(self, values, spools, low_g, slots):
+        """Try what the user entered, and keep it only if everything arrived."""
+        host = re.sub(r"^\w+://", "", str(values.get("host") or "").strip()).split("/")[0]
+        if host.count(":") == 1:      # people copy it from the browser, but 8123 is the port of the web page
+            host = host.split(":")[0]
+        if not re.fullmatch(r"[\w.:-]+", host):
+            raise UserError("Enter the address of your Home Assistant, such as 192.168.1.20.")
+        port = str(values.get("port") or "").strip() or "1883"
+        if not port.isdigit() or not 0 < int(port) < 65536:
+            raise UserError("The port must be a number. It is usually 1883.")
+        user, password, old = str(values.get("user") or "").strip(), str(values.get("password") or ""), self.saved
+        if not password and old and (old["host"], old["port"], old["user"]) == (host, int(port), user):
+            password = old["password"]      # left empty: no change
+        same = old and old["host"] == host
+        saved = {"host": host, "port": int(port), "user": user, "password": password,
+                 "sent": old["sent"] if same else {}, "slots": old["slots"] if old else {}, "at": 0}
+        paused = self.paused_until
+        with self._alone():
+            try:
+                self._send(saved, spools, low_g, slots, everything=True)
+            except UserError:
+                self.paused_until = paused      # a typo here says nothing about the connection in use
+                raise
+
+    @contextmanager
+    def _alone(self):
+        if not self.busy.acquire(blocking=False):      # waiting could hang Orca, see above
+            raise UserError("Spool Ledger is still talking to Home Assistant. Try again in a moment.")
+        try:
+            yield
+        finally:
+            self.busy.release()
+
+    def due(self):
+        """Whether an update that failed can be tried again."""
+        return bool(self.problem) and time.time() >= self.paused_until
+
+    def update(self, spools, low_g, slots):
+        """Send what changed, if anything did. A failure is kept for the page and never gets in the way of tracking."""
+        if not self.saved or time.time() < self.paused_until or not self.busy.acquire(blocking=False):
+            return
+        try:
+            self._send(self.saved, spools, low_g, slots)
+        except UserError as error:
+            self.problem = str(error)
+        finally:
+            self.busy.release()
+
+    def _send(self, saved, spools, low_g, slots, everything=False):
+        now = time.time()
+        if slots is None:      # Orca has not heard from the printer yet
+            slots = saved["slots"]
+        wanted = ha_messages(spools, low_g, slots, now)
+        digests = {topic: hashlib.sha256(text.encode()).hexdigest()[:16] for topic, text in wanted.items()}
+        changed = {topic: text for topic, text in wanted.items() if everything or saved["sent"].get(topic) != digests[topic]}
+        gone = [topic for topic in saved["sent"] if topic not in wanted]
+        if not gone and set(changed) <= {"spool_ledger/changed"}:
+            return
+        # When connecting, clear out spools that another copy of the plugin, or an earlier connection, left behind.
+        self._publish(saved, {**{topic: "" for topic in _settings_first(gone)}, **changed}, HA_TOPICS if everything else ())
+        self._save({**saved, "sent": digests, "slots": slots, "at": now})
+
+    def _publish(self, saved, messages, only=()):
+        try:
+            mqtt_publish(saved["host"], saved["port"], saved["user"], saved["password"], messages, only)
+        except PermissionError:
+            self.paused_until = math.inf      # until the user presses a button: never ask over and over
+            raise UserError("Orca did not allow the connection. Try again and choose Yes when it asks.") from None
+        except UserError:
+            self.paused_until = time.time() + HA_PAUSE
+            raise
+        except (OSError, http.client.HTTPException, UnicodeError) as error:
+            self.paused_until = time.time() + HA_PAUSE
+            raise UserError(f"No answer from {saved['host']} on port {saved['port']} ({getattr(error, 'strerror', None) or error}). Check the address, and that the MQTT "
+                            "broker is running in Home Assistant.") from None
+        self.problem, self.paused_until = "", 0.0
+
+    def disconnect(self):
+        """Take the sensors away and forget the login. Returns what to tell the user."""
+        with self._alone():
+            saved, text = self.saved, "Home Assistant is disconnected and the spools are gone from it."
+            if not saved:
+                return ""
+            try:
+                self._publish(saved, {topic: "" for topic in _settings_first(saved["sent"])})
+            except UserError:
+                text = "Home Assistant is disconnected. It could not be reached, so it still shows the last figures. To remove " \
+                       "them, connect again and then press Disconnect."
+            os.remove(self.path)
+            self.saved, self.problem, self.paused_until = None, "", 0.0
+            return text
+
+
+# ---------------------------------------------------------------------------------------------------
 # The page
 # ---------------------------------------------------------------------------------------------------
 
@@ -1375,7 +1667,7 @@ PAGE = r"""<!DOCTYPE html>
   summary { cursor: pointer; font-weight: 600; } #more > summary { display: flex; align-items: center; gap: 11px; min-height: 48px; list-style: none; } #more > summary::-webkit-details-marker { display: none; } #more[open] > summary { border-bottom: 1px solid var(--sl-line); } #more[open] .chev { transform: rotate(90deg); }
   .set { display: flex; align-items: center; justify-content: space-between; gap: 8px 20px; flex-wrap: wrap; padding: 11px 0; border-bottom: 1px solid var(--sl-soft); } .set > :first-child { flex: 1; min-width: 200px; } .set input { width: 74px; text-align: right; }
   .seg { display: flex; border: 1px solid var(--sl-outline); border-radius: 6px; overflow: hidden; } .seg button, .seg button.quiet { border: 0; border-radius: 0; padding: 6px 15px; } .seg button + button, .seg button.quiet + button { border-left: 1px solid var(--sl-outline); } .seg button:focus-visible { outline-offset: -3px; }
-  .empty { padding: 10px 0; margin: 0; } .note button { margin-left: 8px; } .note.ok { border-left: 5px solid #16a34a; }
+  .empty { padding: 10px 0; margin: 0; } .note button { margin-left: 8px; } .note .bar button { margin: 8px 0 0; } .note.ok { border-left: 5px solid #16a34a; }
   .steps { list-style: none; margin: 0; padding: 0; } .steps li { display: flex; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--sl-soft); } .steps div > b { display: block; font-size: 14px; } .steps i { flex: none; width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid var(--sl-outline); display: grid; place-items: center; font-style: normal; font-weight: 700; }
   .steps .done div > b { font-weight: 400; color: var(--sl-muted); } .steps .now i { background: var(--orca-accent); border-color: var(--orca-accent); color: #fff; } .steps .done i { background: #16a34a; border-color: #16a34a; color: #fff; } .area .foot { margin: 0; padding: 11px 0; }
   .swap { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--sl-soft); border-radius: 8px; background: var(--sl-panel); }
@@ -1500,7 +1792,8 @@ PAGE = r"""<!DOCTYPE html>
       return '<div class="line"><span class="num">' + g(l.grams) + '</span>' + lineDot(l) + '<span>' + (s ? esc(s.name) + nth(s) : esc(short(l.preset) || l.type)) + '</span><span>' + (s ? "has " + g(s.remaining) : "no spool matches yet") + '</span></div>'; }).join("") : "");
   }
   function noticeHtml() {
-    return (S.notice ? '<div class="note">' + esc(S.notice) + (S.replaced ? btn("undo-restore", "", "Undo the restore") : "") + '</div>' : "") + (saved ? '<div class="note ok" role="status">' + esc(saved) + '</div>' : "");
+    return (S.newer ? '<div class="note"><b>Another copy of Spool Ledger on this computer has newer spools.</b><br>It holds ' + esc(S.newer.holds) + ', last changed: ' + esc(when(S.newer.at)) + '. If you use them, you can undo it until you close Orca.<div class="bar">' +
+      btn("newer", "yes", "Use the newer spools") + btn("newer", "no", "Keep these") + '</div></div>' : "") + (S.notice ? '<div class="note">' + esc(S.notice) + (S.replaced ? btn("undo-restore", "", "Undo") : "") + '</div>' : "") + (saved ? '<div class="note ok" role="status">' + esc(saved) + '</div>' : "");
   }
   function isNew() { return !S.spools.length && !S.jobs.length; }
   function guideHtml() {      // the first start: what is still missing, one step at a time
@@ -1633,6 +1926,22 @@ PAGE = r"""<!DOCTYPE html>
       (part ? (ask ? act(where, "The whole print is still deducted, because the printer did not say where it stopped.") : "") + act(btn("undo", j.id, "Undo"), open.length ? "Puts " + g(sum) + " back on your " + many + "." : "") + (ask ? "" : act(where, j.stop ? "If that is not right." : "If it stopped before the end.")) :
         act(btn("redo", j.id, again), open.length ? "Takes " + g(sum) + " off your " + many + "." : ""))) + '</div>';
   }
+  function haHtml(set) {
+    var h = S.ha; if (!h.on) return set("Home Assistant", "See your spools on your phone, also when you are out. Optional.", btn("ha", "", "Connect"));
+    return set("Home Assistant", h.problem ? '<span class="flag" role="status">Not up to date.</span> ' + esc(h.problem) : "Connected to " + esc(h.host) + ". Last sent: " + esc(when(h.at)) + ".",
+      '<span class="bar">' + (h.problem ? btn("ha-retry", "", "Try again") : "") + btn("ha", "", "Change") + btn("ha-off", "", "Disconnect") + '</span>');
+  }
+  function haSheet() {
+    var h = S.ha;
+    open("Connect Home Assistant", '<p>Your spools show up in Home Assistant, with the weight, colour and AMS slot of each. You can look at them on your phone, but only change them here.</p>' +
+      '<ol><li>In Home Assistant, install the <b>Mosquitto broker</b> app, and add <b>MQTT</b> under Devices & services. Already there? Go on.</li><li>In that app\'s <b>Configuration</b>, add a username and password under <b>Logins</b>, just for Spool Ledger. Restart the app.</li><li>Enter them here.</li></ol>' +
+      '<label for="h-host">Address of Home Assistant on your network</label><input id="h-host" autocomplete="off" spellcheck="false" placeholder="Such as 192.168.1.20" value="' + esc(h.host) + '">' +
+      '<label for="h-user">Username</label><input id="h-user" autocomplete="off" spellcheck="false" value="' + esc(h.user) + '"><label for="h-pass">Password</label><input id="h-pass" type="password" autocomplete="new-password"' + (h.password ? ' placeholder="Leave empty to keep it"' : "") + '>' +
+      '<details' + (h.port && h.port !== 1883 ? " open" : "") + '><summary>Details</summary><label for="h-port">Port</label><input id="h-port" inputmode="numeric" value="' + (h.port || 1883) + '"></details>' +
+      '<p class="sub muted">Orca asks if the plugin may connect to that address. Choose Yes. Your spools go straight there and nowhere else, and prints are not sent. The password is kept in a file on this computer and is not part of a backup.</p>', "Connect", function () {
+      fail(""); send({do: "ha_on", host: val("h-host"), user: val("h-user"), password: $("h-pass").value, port: val("h-port")}); });
+    $("modal").querySelector(".sheet").classList.add("wide");
+  }
   function moreHtml() {
     var old = S.spools.filter(function (s) { return s.retired; });
     function set(title, text, control) { return '<div class="set"><div><b>' + title + '</b><div class="sub muted">' + text + '</div></div>' + control + '</div>'; }
@@ -1642,9 +1951,9 @@ PAGE = r"""<!DOCTYPE html>
       set("Running low", "Mark a spool when it has less than this left.", '<label><input id="low" type="number" min="0" aria-label="Running low, in grams" value="' + S.low_g + '"> g</label>') +
       set("Log use by hand", "For prints started on the printer itself.", btn("log", "", "Log use")) +
       set("Backup", "Copies your spools and prints to your Downloads folder. Orca asks you first.", '<span class="bar">' + btn("backup", "", "Save a backup") + btn("restore-file", "", "Restore") + '</span>') +
-      (old.length ? set("Finished spools", old.length > 1 ? old.length + " spools you marked as finished." : "1 spool you marked as finished.", btn("fold", "old", isOpen("old") ? "Hide" : "Show").replace("<button", '<button id="x-old" aria-expanded="' + isOpen("old") + '"')) +
+      haHtml(set) + (old.length ? set("Finished spools", old.length > 1 ? old.length + " spools you marked as finished." : "1 spool you marked as finished.", btn("fold", "old", isOpen("old") ? "Hide" : "Show").replace("<button", '<button id="x-old" aria-expanded="' + isOpen("old") + '"')) +
         (isOpen("old") ? old.map(function (s) { return '<div class="line">' + dot(s.color) + '<span class="grow">' + esc(s.name) + nth(s) + '</span>' + btn("restore", s.id, "Bring back") + '</div>'; }).join("") : "") : "") +
-      '<p class="sub muted foot">Saved on this computer only: ' + esc(S.path) + '</p></details>';
+      '<p class="sub muted foot">Saved on this computer: ' + esc(S.path) + '</p></details>';
   }
   function render() {
     if (!S) return;
@@ -1799,7 +2108,7 @@ PAGE = r"""<!DOCTYPE html>
       '<li><b>A new roll of the same filament:</b> press <b>Edit</b>, then <b>Add a roll</b>. It waits in stock as a spare, or goes in the slot right away. Bought a few? Say how many.</li><li><b>Back to an older one of the same filament:</b> press <b>Move to AMS</b> next to it. Without an AMS, press <b>Use this one</b>.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
       '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> open it under Prints and press <b>Undo</b>.</li><li><b>It failed or you stopped it:</b> nothing to do. Each colour is charged only what it had used by the layer it stopped on. If the printer did not report the layer, you are asked for it.</li><li><b>That layer is wrong:</b> press <b>Change where it stopped</b>.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
       '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered.</li>' +
-      '<li>Prints started on the printer itself are not seen. Add them under Settings and tools, <b>Log use</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>A new name or colour also shows on past prints with that spool. If it is really another spool, press <b>Add as another spool</b> while you edit.</li><li>Everything stays on this computer. <b>Save a backup</b> under Settings and tools makes a copy.</li></ul>' +
+      '<li>Prints started on the printer itself are not seen. Add them under Settings and tools, <b>Log use</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>A new name or colour also shows on past prints with that spool. If it is really another spool, press <b>Add as another spool</b> while you edit.</li><li>Everything stays on this computer, unless you connect Home Assistant. <b>Save a backup</b> under Settings and tools makes a copy.</li></ul>' +
       '<h3>Report a problem</h3><p>Tell us on GitHub, with a free account. ' + btn("report", "", "Report a problem", "link").replace("<button", '<button type="button"') + '</p>' +
       '<p class="sub muted">Spool Ledger is free. ' + btn("coffee", "", "Buy me a coffee", "link").replace("<button", '<button type="button"') + '</p>', "Close", close);
     $("modal").querySelector("[data-act=close]").remove(); $("modal").querySelector(".sheet").classList.add("wide");
@@ -1833,6 +2142,8 @@ PAGE = r"""<!DOCTYPE html>
     else if (a === "works") linkSheet("works", "It works on my printer", "Your report helps others with the same printer. It is a short form on GitHub, with a free account, and anyone can read it. The address holds the plugin's version, and nothing about your spools or prints.", WORKS);
     else if (a === "copy-link") copyLink();
     else if (a === "coffee") linkSheet("coffee", "Buy me a coffee", "Spool Ledger is free. If it saves you a failed print, you can buy me a coffee. Scan the code with your phone:", COFFEE, '%QR%'); else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "many") manySheet(); else if (a === "many-more") manyMore(); else if (a === "many-drop") { b.closest(".many").remove(); if (!$("many").children.length) manyMore(); manyCount(); } else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
+    else if (a === "ha") haSheet(); else if (a === "ha-off") send({do: "ha_off"}); else if (a === "ha-retry") send({do: "ha_retry"});
+    else if (a === "newer") send({do: "newer", value: id === "yes"});
     else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "restore-file") restoreSheet(); else if (a === "backup") { saved = ""; send({do: "backup"}); } else if (a === "undo-restore") send({do: "undo_restore"});
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? free(t) : t.slot === id; }).map(function (t) {
@@ -1878,6 +2189,7 @@ PAGE = r"""<!DOCTYPE html>
   setInterval(function () { if (!document.hidden && S && !sheet) send({do: "poll"}); }, 4000);
   orca.onMessage(function (m) {
     if (m.type === "state") { S = m; if (m.done) { close(); fail(""); } render(); }
+    else if (m.type === "ha") { if (S) { S.ha = m.ha; render(); } }
     else if (m.type === "backup") confirmSheet(m);
     else if (m.type === "saved") { saved = m.text; fail(""); render(); window.scrollTo(0, 0); }
     else if (m.type === "opened") { if ($("a-done")) $("a-done").textContent = m.text; }
@@ -1978,6 +2290,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         self._log_seen = None     # the log as it was then
         self._seen = ""           # the last thing that proved tracking works
         self._problem = ""        # why the last slice or print could not be read
+        self._ha = None
 
     def get_name(self):
         return "Spools"
@@ -2006,6 +2319,13 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
                 self._ledger = Ledger(orca.host.plugin.storage())
             return self._ledger
 
+    @property
+    def ha(self):
+        with self._open_lock:
+            if self._ha is None:
+                self._ha = HomeAssistant(orca.host.plugin.storage())
+            return self._ha
+
     # -- page -----------------------------------------------------------------------------------
 
     def on_message(self, data):
@@ -2030,11 +2350,19 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         if action == "open":
             self.post_message({"type": "opened", "text": open_page(msg.get("page"))})
             return
+        if action == "ha_off":
+            text = self.ha.disconnect()
+            self._push(done=True)
+            self.post_message({"type": "saved", "text": text})
+            return
         if action in ("restore", "undo_restore"):
             if action == "restore":
                 ledger.restore(msg.get("text") or "")
             else:
                 ledger.undo_restore()
+            self._seen = ""
+        elif action == "newer":
+            ledger.take_newer(msg.get("value") is True)
             self._seen = ""
         elif action == "add_spool":
             ledger.add_spools(msg.get("spools") or [])
@@ -2072,11 +2400,15 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             ledger.set_theme(msg.get("value"))
         elif action == "sort":
             ledger.set_sort(msg.get("value"))
-        elif action not in ("ready", "refresh", "poll"):
+        elif action not in ("ready", "refresh", "poll", "ha_on", "ha_retry"):
             return
         before = self._project, self._ams
         self._look()
-        if action == "poll" and before == (self._project, self._ams):
+        if action == "ha_on":
+            self.ha.connect(msg, *self._figures(self._state()))
+        elif action == "ha_retry":
+            self.ha.paused_until = 0.0
+        if action == "poll" and before == (self._project, self._ams) and not self.ha.due():
             return
         self._push(done=action not in ("ready", "refresh", "poll"))
 
@@ -2108,10 +2440,24 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             self._ams = read_ams(storage)
 
     def _push(self, done=False):
+        state = self._state()
+        state["done"], state["ha"] = done, self.ha.view()
+        self.post_message(state)
+        self.ha.update(*self._figures(state))      # last, because it can take a moment
+        if self.ha.view() != state["ha"]:
+            self.post_message({"type": "ha", "ha": self.ha.view()})
+
+    @staticmethod
+    def _figures(state):
+        """What Home Assistant gets to see: the spools, the limit for running low, and where the spools are."""
+        return state["spools"], state["low_g"], {t["spool"]: t["slot"] for t in state["ams"] if t["spool"]} if state["ams"] else None
+
+    def _state(self):
+        """Everything the page shows."""
         ledger = self.ledger
         with ledger.lock:
             trays = self._trays()      # first, because it tells the ledger what is loaded
-            state = {"type": "state", "done": done, **ledger.view(), "plan": ledger.matched(self._plan), "ams": trays}
+            state = {"type": "state", **ledger.view(), "plan": ledger.matched(self._plan), "ams": trays}
             state["project"], state["presets"] = self._project
             state["ams_why"], state["log_low"] = self._ams[1], self._ams[1] == LOG_TOO_LOW
             loaded = {tray["spool"]: tray["slot"] for tray in state["ams"] if tray["spool"]}
@@ -2128,7 +2474,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
                 line for line in ledger.matched(self._project[0])
                 if not line["spool"] and (norm_preset(line["preset"]), line["color"]) not in asked]
             state["status"] = self._status(state)
-        self.post_message(state)
+            return state
 
     def _trays(self):
         """The filaments in the AMS, each with the spool it belongs to."""

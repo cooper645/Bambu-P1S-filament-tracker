@@ -2,7 +2,8 @@
 
 It is written from the C++ bindings and keeps the rules that matter: UI calls are refused on the slicing
 thread or under the plugin's lock, and files outside the plugin's storage and its declared permissions are
-denied, as Orca's audit hook does off the UI thread.
+denied, as Orca's audit hook does off the UI thread. Connecting asks the user once per host. A thread or a plain
+socket would ask again, so those count as denied.
 """
 import enum
 import importlib.util
@@ -10,6 +11,7 @@ import json
 import os
 import pathlib
 import sys
+import threading
 import types
 
 PLUGIN = pathlib.Path(__file__).parent.parent / "spool_ledger_any.py"
@@ -36,7 +38,21 @@ READS = {"os.listdir", "os.scandir", "os.walk"}
 STDLIB = os.path.realpath(os.path.dirname(os.__file__))
 
 
+def audit_network(host, event, args):
+    if event == "http.client.connect":
+        if args[1] not in host.network:
+            host.asked.append(args[1])
+            if not host.allow_network:
+                raise PermissionError("the user said no")
+            host.network.add(args[1])
+    elif event == "_thread.start_new_thread" or not host.network:
+        host.denied.append((event, args))
+        raise PermissionError(f"plugin may not {event}")
+
+
 def audit(event, args):
+    if ACTIVE and ACTIVE[-1].thread == threading.get_ident() and event.startswith(("socket.", "http.client.connect", "_thread.start_new")):
+        audit_network(ACTIVE[-1], event, args)
     if not ACTIVE or event not in WRITES | READS | {"open"} or not isinstance(args[0], (str, bytes, os.PathLike)):
         return
     host, path = ACTIVE[-1], os.path.realpath(os.fsdecode(args[0]))
@@ -62,6 +78,8 @@ class Host:
         self.storage = str(storage)
         self.data_dir = os.path.realpath(self.storage.split("orca_plugins")[0])
         self.denied = []
+        self.thread = threading.get_ident()
+        self.network, self.asked, self.allow_network = set(), [], True
         self.posted, self.notes, self.permissions = [], [], {}
         self.slicing = False
         self.registered = []
@@ -129,4 +147,4 @@ class Host:
             self.plugin.on_message(message)
         finally:
             ACTIVE.pop()
-        return self.posted[-1] if self.posted else None
+        return next((m for m in reversed(self.posted) if m["type"] != "ha"), None)
