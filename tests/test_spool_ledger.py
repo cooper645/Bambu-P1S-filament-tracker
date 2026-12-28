@@ -583,6 +583,44 @@ class Ams(Case):
             state = self.edit(spool, preset=preset)
             self.assertEqual(state["spools"][0]["type"], kind)
 
+    PLA = "Bambu PLA Basic @BBL P1S 0.4 nozzle"
+
+    def test_the_preset_decides_the_material_of_a_new_spool(self):
+        for kind, preset, right in (("PETG", self.PLA, "PLA"), ("PETG", "", "PETG"), ("PETG", "My own", "PETG"), ("PLA-S", "Bambu Support For PLA @BBL P1S", "PLA-S"),
+                                    ("PA6-CF", "Bambu PA6-CF @BBL X1C", "PA6-CF"), ("PETG", "Mine for PLA and PETG", "PETG"), ("PLA", "My own @BBL PETG", "PLA")):
+            self.add("Green", "#00E61A", preset=preset, type=kind)      # picked from a slot, then the preset was changed
+            self.assertEqual(self.state()["spools"][-1]["type"], right, preset)
+
+    def test_a_material_stored_wrong_is_corrected(self):
+        green = ("A2", "PETG", "00E61AFF")
+        spool = self.add("Bambu PLA Basic", "#00E61A", preset=self.PLA, type="PLA", left=95)
+        own = self.add("Odd", "#0B6CC4", preset="My own", type="ABS")
+        path = self.storage / "spool_ledger.json"
+        old = json.loads(path.read_text())
+        old["spools"][0]["type"] = "PETG"                    # as an edit before 0.7.1 left it
+        path.write_text(json.dumps(old))
+        self.host = Host(self.storage)
+        self.report_ams(green)
+        state = self.state()
+        self.assertEqual([(s["type"], s["kind"], s["remaining"]) for s in state["spools"]], [("PLA", "PLA", 95), ("ABS", "ABS", 1000)])
+        self.assertIsNone(state["ams"][0]["spool"])          # green PETG is not this spool
+        self.report_ams(("A2", "PLA", "00E61AFF"))
+        self.assertEqual(self.state()["ams"][0]["spool"], spool)
+        state = self.host.page(do="restore", text=json.dumps({"backup": "Spool Ledger", "saved_at": 1, **old}))
+        self.assertEqual([s["type"] for s in state["spools"]], ["PLA", "ABS"])
+
+        line = {"slot": 1, "type": "PETG", "preset": self.PLA, "color": "#00E61A", "grams": 5, "spool": spool}
+        old["jobs"] = [{"id": "j", "at": 1, "kind": "print", "name": "x", "fraction": 1.0, "outcome": "sent", "device": "", "lines": [line]}]
+        path.write_text(json.dumps(old))                     # Orca said that this preset is PETG, whatever its name
+        self.assertEqual(Host(self.storage).page(do="ready")["spools"][0]["type"], "PETG")
+
+    def test_a_print_of_another_material_does_not_set_the_preset(self):
+        spool = self.add("Green PLA", "", preset="", type="PLA")
+        self.send([(1, BLACK, 10)])
+        ask, = self.state()["waiting"]
+        state = self.host.page(do="assign", id=ask["job"], line=ask["line"], spool=spool)
+        self.assertEqual([(s["preset"], s["type"], s["color"], s["remaining"]) for s in state["spools"]], [("", "PLA", BLACK, 990)])
+
     def test_a_spare_roll_takes_over(self):
         self.report_ams(("A1", "PETG", "161616FF"))
         first = self.track_all()["spools"][0]["id"]
