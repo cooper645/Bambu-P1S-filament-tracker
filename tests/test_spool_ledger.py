@@ -526,6 +526,28 @@ class Ams(Case):
         self.report_ams(black)                                              # put back in: recognised again
         self.assertIsNotNone(self.slots()["A1"][0])
 
+    def edit(self, spool, **changes):
+        now = next(s for s in self.state()["spools"] if s["id"] == spool)
+        return self.host.page(do="edit_spool", id=spool, values={**now, "remaining": "", **changes})
+
+    def test_an_edited_spool_keeps_its_slot_and_prints(self):
+        self.report_ams(("A1", "PETG", "161616FF"))
+        spool = self.track_all()["spools"][0]["id"]
+        self.send([(1, BLACK, 100)])
+        self.edit(spool, name="Olive PETG", color="#6B7339")
+        self.assertEqual(self.slots()["A1"], ("Olive PETG", "Black PETG"))
+        self.assertEqual(self.state()["jobs"][0]["lines"][0]["spool"], spool)
+        self.send([(1, BLACK, 100)])
+        self.assertEqual(self.left(spool), 800)
+        self.report_ams(("A1", "PETG", "6B7339FF"))
+        self.assertEqual(self.slots()["A1"], ("Olive PETG", ""))
+
+    def test_the_material_follows_an_edited_preset(self):
+        spool = self.add("Mine", preset="", type="PETG")
+        for preset, kind in (("My own", "PETG"), ("SUNLU PLA+ 2.0 @BBL P1S", "PLA"), ("Bambu PA-CF @BBL X1C", "PA-CF"), ("Generic TPU", "TPU")):
+            state = self.edit(spool, preset=preset)
+            self.assertEqual(state["spools"][0]["type"], kind)
+
     def test_a_moved_spool_can_be_finished_or_deleted(self):
         self.report_ams(("A1", "PETG", "161616FF"), ("A2", "", ""))
         for step in ({"do": "retire", "value": True}, {"do": "delete_spool"}):

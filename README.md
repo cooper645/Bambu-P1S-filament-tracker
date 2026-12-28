@@ -66,6 +66,8 @@ If the slot shows as empty, set its filament on the Device page first. Printers 
 
 The two **Move** buttons only change Spool Ledger, not the printer. If you load a different filament, set it on the Device page too. Until you do, the slot shows what the printer still says.
 
+If you **Edit** a spool's name or colour, its past prints show the change too. If it's really another spool, press **Add as another spool** while you edit. The old one then keeps its name, weight and prints.
+
 A spool in stock keeps its weight. To add a spool you haven't loaded yet, press **Add spool**. It's easier to wait until you load it, because then the material and colour are filled in for you.
 
 ### When a print goes wrong

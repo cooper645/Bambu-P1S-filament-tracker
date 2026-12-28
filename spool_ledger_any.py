@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.7.0"
+# version = "0.7.1"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -48,7 +48,7 @@ from datetime import datetime
 
 import orca
 
-VERSION = "0.7.0"            # the same as in the header above
+VERSION = "0.7.1"            # the same as in the header above
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
@@ -89,6 +89,12 @@ def is_type(item, kind):
     if item.get("type"):
         return item["type"].casefold() == kind.casefold()
     return bool(kind) and kind.casefold() in norm_preset(item["preset"]).split()
+
+
+def preset_type(preset):
+    """The material named in a preset, such as 'PETG' for 'SUNLU PETG @BBL P1S', or ''."""
+    match = re.search(r"(?<![A-Z])(PLA|PETG|ABS|ASA|TPU|PCTG|PC|PA|PVA|HIPS|PET|PP)(-[CG]F)?(?![A-Z])", preset.upper())
+    return match.group(0) if match else ""
 
 
 def color_name(color):
@@ -847,7 +853,13 @@ class Ledger:
             fields = self._spool_fields(values)
             if values.get("remaining") not in (None, ""):
                 fields.update(base_g=to_grams(values["remaining"], "Weight left"), base_at=time.time())
+            if norm_preset(fields["preset"]) != norm_preset(spool["preset"]):
+                fields["type"] = preset_type(fields["preset"]) or spool["type"]
+            before = self.place(self.trays)
             spool.update(fields)
+            for tray, was, now in zip(self.trays, before, self.place(self.trays)):
+                if was == spool_id != now:      # a correction does not take the spool out of its slot
+                    self.data["slots"][tray["slot"]] = {"spool": spool_id, "told": [tray["type"], tray["color"]]}
             self.save()
 
     def _twins(self, spool):
@@ -1223,7 +1235,7 @@ def _backup_job(raw):
 PAGE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="system"><head><meta charset="utf-8"><title>Spool Ledger</title>
 <style>
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; } [hidden] { display: none !important; }
   body { margin: 0; padding: 22px 26px 64px; font-size: 13px; line-height: 1.45; }
   main { max-width: 820px; margin: 0 auto; }
   h1 { font-size: 19px; margin: 0; } h2 { font-size: 15px; margin: 0; }
@@ -1286,6 +1298,7 @@ PAGE = r"""<!DOCTYPE html>
   .steps { list-style: none; margin: 0; padding: 0; } .steps li { display: flex; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--sl-soft); } .steps div > b { display: block; font-size: 14px; } .steps i { flex: none; width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid var(--sl-outline); display: grid; place-items: center; font-style: normal; font-weight: 700; }
   .steps .done div > b { font-weight: 400; color: var(--sl-muted); } .steps .now i { background: var(--orca-accent); border-color: var(--orca-accent); color: #fff; } .steps .done i { background: #16a34a; border-color: #16a34a; color: #fff; } .area .foot { margin: 0; padding: 11px 0; }
   .swap { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--sl-soft); border-radius: 8px; background: var(--sl-panel); }
+  details + .swap { margin: 14px 0 0; }
   footer { position: fixed; left: 0; right: 0; bottom: 0; padding: 0 26px; background: var(--orca-bg); border-top: 1px solid var(--sl-line); font-size: 12px; } footer > div { display: flex; align-items: center; gap: 2px 14px; max-width: 820px; min-height: 36px; margin: 0 auto; }
   footer button.link { display: flex; align-items: center; gap: 6px; text-decoration: none; color: var(--sl-muted); font-size: 12px; } footer button.link:hover { color: var(--orca-fg); text-decoration: underline; } .cup { width: 17px; height: 17px; }
   .qr { display: block; width: 168px; margin: 0 auto 6px; background: #fff; border-radius: 8px; } #a-done { min-height: 20px; margin-top: 6px; }
@@ -1297,6 +1310,10 @@ PAGE = r"""<!DOCTYPE html>
   .sheet .bar { margin-top: 18px; justify-content: flex-end; }
   .sheet label.pick { display: flex; gap: 8px; align-items: center; margin: 0; padding: 9px 0; font-size: 13px; border-bottom: 1px solid var(--sl-soft); }
   .sheet.wide { width: 620px; } .sheet h3 { font-size: 13px; margin: 16px 0 4px; } .sheet ul, .sheet ol { margin: 0; padding-left: 20px; } .sheet li { margin: 4px 0; }
+  .chooser { position: relative; } .field, .list [role=option] { display: flex; align-items: center; gap: 9px; min-height: 34px; padding: 5px 10px; cursor: default; user-select: none; -webkit-user-select: none; }
+  .field { border: 1px solid var(--sl-outline); border-radius: 6px; } .field::after { content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0 2px; border: solid currentColor; border-width: 0 1.6px 1.6px 0; transform: rotate(45deg); } .field:focus-visible { outline: 2px solid var(--orca-accent); outline-offset: 1px; }
+  .list { position: absolute; z-index: 2; left: 0; right: 0; top: 100%; margin-top: 4px; padding: 4px; overflow: auto; background: var(--orca-bg); border: 1px solid var(--sl-outline); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.28); } .list.up { top: auto; bottom: 100%; margin: 0 0 4px; }
+  .list [role=option] { border-radius: 5px; } .list .at { background: var(--sl-soft); } .list [aria-selected=true] .grow { font-weight: 600; } .chooser .grow { overflow-wrap: anywhere; } .dot.blank { visibility: hidden; }
   @media (max-width: 700px) { .units { grid-template-columns: minmax(0, 1fr); } .unit { width: 100% !important; } }
   @media (max-width: 620px) { .big { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 18px; } .big .bay:nth-child(3) { border-left: 0; }
     .row { grid-template-columns: 12px 14px minmax(0, 1fr) 40px 70px 82px; } .row.put { grid-template-columns: 12px 14px minmax(0, 1fr) 40px 62px 106px; } .row .gauge { display: none; } .row.kid { padding-left: 20px; } .fold.job { grid-template-columns: 12px minmax(0, 1fr) auto 70px; } .fold.job .when { display: none; } }
@@ -1319,11 +1336,46 @@ PAGE = r"""<!DOCTYPE html>
   function active() { return S.spools.filter(function (s) { return !s.retired; }); }
   function short(p) { return (p || "").split(" @")[0]; }
   function btn(act, id, text, cls) { return '<button class="' + (cls || "quiet") + '" data-act="' + act + '" data-id="' + esc(id) + '">' + text + '</button>'; }
-  function options(sel, blank) {
-    var list = active(), cur = sel && spool(sel);
-    if (cur && cur.retired) list = list.concat([cur]);
-    return '<option value="">' + esc(blank) + '</option>' + list.map(function (s) {
-      return '<option value="' + s.id + '"' + (s.id === sel ? " selected" : "") + '>' + esc(s.name + ", " + g0(s.remaining) + " left") + '</option>'; }).join("");
+  // A list to choose a spool from. The system's own lists cannot show a coloured circle. The choice is kept in a hidden field called `id`.
+  function chooser(id, label, list, sel, extra) {
+    var none = '<span class="grow muted">Choose a spool</span>', now = none;
+    var rows = list.map(function (s) {
+      var at = slotOf(s), html = dot(s.color) + '<span class="grow">' + esc(s.name) + (at || s.retired ? ' <span class="muted">' + (at ? "in " + esc(at) : "finished") + '</span>' : "") + '</span><span class="num">' + g0(s.remaining) + ' left</span>';
+      return {id: s.id, html: html, text: s.name}; }).concat(extra ? [{id: "new", html: '<span class="dot blank"></span><span class="grow">' + esc(extra) + '</span>', text: extra}] : []);
+    rows.forEach(function (r) { if (r.id === sel) now = r.html; });
+    return '<label id="' + id + '-l">' + label + '</label><div class="chooser"><input type="hidden" id="' + id + '" value="' + esc(sel) + '">' +
+      '<div id="' + id + '-box" class="field" role="combobox" tabindex="0" aria-haspopup="listbox" aria-expanded="false" aria-controls="' + id + '-list" aria-labelledby="' + id + '-l ' + id + '-box">' + now + '</div>' +
+      '<div id="' + id + '-list" class="list" role="listbox" aria-labelledby="' + id + '-l" hidden>' + rows.map(function (r, i) {
+        return '<div id="' + id + '-' + i + '" role="option" data-value="' + esc(r.id) + '" data-text="' + esc(r.text.toLowerCase()) + '" aria-selected="' + (r.id === sel) + '">' + r.html + '</div>'; }).join("") + '</div></div>';
+  }
+  function choices(box) { return [].slice.call(box.nextSibling.children); }
+  function light(box, row) {      // the row the keyboard is on
+    choices(box).forEach(function (r) { r.classList.toggle("at", r === row); });
+    if (!row) return box.removeAttribute("aria-activedescendant");
+    box.setAttribute("aria-activedescendant", row.id); row.scrollIntoView({block: "nearest"});
+  }
+  function unroll(box, show) {
+    var list = box.nextSibling, at = box.getBoundingClientRect(), below = window.innerHeight - at.bottom - 12, up = below < 200 && at.top > below;
+    list.hidden = !show; box.setAttribute("aria-expanded", show); list.classList.toggle("up", up); list.style.maxHeight = Math.max(120, Math.min(340, up ? at.top - 12 : below)) + "px";
+    light(box, show ? choices(box).find(function (r) { return r.getAttribute("aria-selected") === "true"; }) || choices(box)[0] : null);
+  }
+  function choose(box, row) {
+    var field = box.previousSibling; choices(box).forEach(function (r) { r.setAttribute("aria-selected", r === row); });
+    box.innerHTML = row.innerHTML; field.value = row.dataset.value; unroll(box, false); field.dispatchEvent(new Event("change", {bubbles: true}));
+  }
+  function rolled() { return document.querySelector(".field[aria-expanded=true]"); }
+  function chooserKey(ev, box) {      // the same keys as a system list
+    var rows = choices(box), shown = rolled() === box, i = rows.findIndex(function (r) { return r.classList.contains("at"); }), to = {ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: rows.length - 1}[ev.key];
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.key === "Tab") { if (shown) unroll(box, false); return; }
+    if (ev.key.length === 1 && ev.key !== " ") {      // typing a letter goes to the next spool that starts with it
+      if (!shown) { unroll(box, true); i = -1; }
+      var hit = rows.slice(i + 1).concat(rows.slice(0, i + 1)).find(function (r) { return r.dataset.text.indexOf(ev.key.toLowerCase()) === 0; }); if (hit) light(box, hit);
+    } else if (ev.key === "Enter" || ev.key === " ") { if (shown) choose(box, rows[i]); else unroll(box, true); }
+    else if (to === undefined) return;
+    else if (!shown) unroll(box, true);
+    else light(box, rows[Math.max(0, Math.min(rows.length - 1, to))]);
+    ev.preventDefault();
   }
   function share(left, full) { return Math.max(0, Math.min(1, left / (full || 1000))); }
   function low(s) { return s.remaining < 0 ? "Check weight" : s.remaining < S.low_g ? "Running low" : ""; }
@@ -1354,7 +1406,7 @@ PAGE = r"""<!DOCTYPE html>
     var open = isOpen("plan");
     return btn("fold", "plan", open ? "Hide" : "Show each colour", "link").replace("<button", '<button id="x-plan" aria-expanded="' + open + '"') + (open ? S.plan.map(function (l) {
       var s = l.spool && spool(l.spool);
-      return '<div class="line"><span class="num">' + g(l.grams) + '</span>' + dot(s ? s.color : l.color) + '<span>' + esc(s ? s.name : short(l.preset) || l.type) + '</span><span>' + (s ? "has " + g(s.remaining) : "no spool matches yet") + '</span></div>'; }).join("") : "");
+      return '<div class="line"><span class="num">' + g(l.grams) + '</span>' + lineDot(l) + '<span>' + esc(s ? s.name : short(l.preset) || l.type) + '</span><span>' + (s ? "has " + g(s.remaining) : "no spool matches yet") + '</span></div>'; }).join("") : "");
   }
   function noticeHtml() {
     return (S.notice ? '<div class="note">' + esc(S.notice) + (S.replaced ? btn("undo-restore", "", "Undo the restore") : "") + '</div>' : "") + (saved ? '<div class="note ok" role="status">' + esc(saved) + '</div>' : "");
@@ -1446,12 +1498,13 @@ PAGE = r"""<!DOCTYPE html>
     var d = new Date(at * 1000), now = new Date(), days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 864e5);
     return (days === 0 ? "Today" : days === 1 ? "Yesterday" : d.toLocaleDateString(undefined, {day: "numeric", month: "short"})) + ", " + d.toLocaleTimeString(undefined, {timeStyle: "short"});
   }
+  function lineDot(l) { var s = l.spool && spool(l.spool); return dot(s && s.color || l.color); }      // the spool that was charged, or the sliced colour until there is one
   function jobHtml(j) {
     var part = j.fraction && Math.max(1, Math.round(j.fraction * 100)), ask = j.outcome === "failed" && !j.stop && j.fraction === 1, key = "j-" + j.id;
     var state = !j.lines.length ? "Orca gave no weight" : j.outcome === "stored" && !part ? "Saved to the printer, not deducted" : j.outcome === "cancelled" && !part ? "Cancelled, not deducted" :
       ask ? "Failed. Where did it stop?" : !part ? "Undone" : j.stop ? "Stopped at " + (j.stop.at ? "layer " + j.stop.at + " of " + j.stop.of : j.stop.percent + "%") : part < 100 ? part + "% deducted" : "";
     var total = j.lines.reduce(function (t, l) { return t + l.used; }, 0), head = fold(key, "job", '<span><span class="name">' + esc(j.name) + '</span>' + (state ? '<span class="' + (ask ? "flag" : "muted") + '">' + state + '</span>' : "") + '</span><span class="dots">' +
-      j.lines.map(function (l) { return dot(l.color); }).join("") + '</span><span class="num">' + g0(total) + '</span><span class="when">' + esc(when(j.at)) + '</span>', ask);
+      j.lines.map(lineDot).join("") + '</span><span class="num">' + g0(total) + '</span><span class="when">' + esc(when(j.at)) + '</span>', ask);
     if (!isOpen(key, ask)) return head;
     var mine = j.lines.filter(function (l) { return l.spool; }), open = mine.filter(function (l) { return !l.settled; });
     var sum = open.reduce(function (t, l) { return t + (part ? l.used : l.grams); }, 0), many = new Set(open.map(function (l) { return l.spool; })).size > 1 ? "spools" : "spool";
@@ -1460,7 +1513,7 @@ PAGE = r"""<!DOCTYPE html>
     var where = btn("part", j.id, ask ? "Where did it stop?" : j.stop ? "Change where it stopped" : "Only part used", ask ? "main" : "quiet");
     return head + '<div class="body">' + (!j.lines.length ? '<span class="muted">Nothing was deducted. Enter the weight under Settings and tools, Log use.</span>' : "") + j.lines.map(function (l, i) {
       var s = l.spool && spool(l.spool);
-      return '<div class="line"><span class="num">' + g(part ? l.used : l.grams) + '</span>' + dot(l.color) + '<span>' + esc(s ? s.name : short(l.preset) || l.type) + '</span>' + (s ? "" : '<span class="muted">no spool</span>') +
+      return '<div class="line"><span class="num">' + g(part ? l.used : l.grams) + '</span>' + lineDot(l) + '<span>' + esc(s ? s.name : short(l.preset) || l.type) + '</span>' + (!s || s.retired ? '<span class="muted">' + (s ? "finished" : "no spool") + '</span>' : "") +
         (l.settled ? '<span class="muted">before the last weight you set</span>' : "") + '<button class="link" data-act="move" data-id="' + j.id + '" data-line="' + i + '">' + (s ? "Wrong spool?" : "Pick a spool") + '</button></div>';
     }).join("") + (!j.lines.length ? "" : (mine.length && !open.length ? '<p class="sub muted">You set the spool\'s weight after this print, so these buttons no longer change it.</p>' : "") +
       (part ? (ask ? act(where, "The whole print is still deducted, because the printer did not say where it stopped.") : "") + act(btn("undo", j.id, "Undo"), open.length ? "Puts " + g(sum) + " back on your " + many + "." : "") + (ask ? "" : act(where, j.stop ? "If that is not right." : "If it stopped before the end.")) :
@@ -1496,7 +1549,7 @@ PAGE = r"""<!DOCTYPE html>
     sheet = submit;
     $("modal").innerHTML = '<div class="veil"><form class="sheet" role="dialog" aria-modal="true" aria-label="' + esc(title) + '"><h2>' + esc(title) + '</h2>' + body +
       '<div id="sheet-error" class="flag" role="alert"></div><div class="bar"><button type="button" class="quiet" data-act="close">Cancel</button><button type="submit">' + esc(ok) + '</button></div></form></div>';
-    var first = $("modal").querySelector("input:not([type=color]):not([type=checkbox]),select,textarea"); if (first) first.focus();
+    var first = $("modal").querySelector("input:not([type=color]):not([type=checkbox]):not([type=hidden]),select,textarea,.field"); if (first) first.focus();
   }
   function val(id) { var e = $(id); return e ? e.value.trim() : ""; }
   function colorSet() { delete $("f-color").dataset.unset; if ($("f-nocolor")) $("f-nocolor").remove(); }
@@ -1509,7 +1562,7 @@ PAGE = r"""<!DOCTYPE html>
       .concat(S.project.map(function (p) { return {label: short(p.preset) + (p.color ? " " + p.color : ""), name: short(p.preset), preset: p.preset, type: "", color: p.color}; }));
   }
   function spoolSheet(s, slot) {
-    var isNew = !s, from = isNew ? sources() : [], pick = from.length, src = from.find(function (p) { return p.slot === slot; }) || from[0]; s = s || {name: "", preset: "", color: "", full_g: 1000, tare_g: 0};
+    var isNew = !s, from = isNew ? sources() : [], pick = from.length, src = from.find(function (p) { return p.slot === slot; }) || from[0], used = !isNew && S.jobs.some(function (j) { return j.lines.some(function (l) { return l.spool === s.id; }); }); s = s || {name: "", preset: "", color: "", full_g: 1000, tare_g: 0};
     open(isNew ? (slot ? "New spool in " + slot : "Add spool") : s.name, (!isNew && slotOf(s) ? '<div class="swap"><span class="grow">Put a new spool in ' + esc(slotOf(s)) + '?</span><button type="button" class="quiet" data-act="swap" data-id="' + esc(slotOf(s)) + '">New spool</button></div>' : "") + (pick ? '<label for="f-from">Filament</label><select id="f-from">' + from.map(function (p, i) {
         return '<option value="' + i + '"' + (p === src ? " selected" : "") + '>' + esc(p.label) + '</option>'; }).join("") + '<option value="">Another filament</option></select>' : '') +
       (isNew ? '<label for="f-left">Filament left now (g)</label><input id="f-left" inputmode="decimal" value="1000">' :
@@ -1519,20 +1572,24 @@ PAGE = r"""<!DOCTYPE html>
       '<label for="f-color">Colour, as in Orca</label><input type="color" id="f-color"' + (s.color ? "" : " data-unset") + ' value="' + esc((s.color || "#808080").toLowerCase()) + '">' + (s.color ? "" : ' <span id="f-nocolor" class="sub muted">Taken from the first print</span>') +
       '<label for="f-full">Filament when full (g)</label><input id="f-full" inputmode="decimal" value="' + s.full_g + '">' +
       '<label for="f-tare">Empty spool weight (g), only for weighing on a scale</label><input id="f-tare" inputmode="decimal" value="' + (s.tare_g || "") + '"></details>' +
+      (used ? '<div id="f-other" class="swap" hidden><span class="grow">Its past prints will show this change too. Is it another spool?</span><button type="button" class="quiet" data-act="another">Add as another spool</button></div>' : "") +
       (isNew ? '' : '<p><button type="button" class="link" data-act="retire" data-id="' + s.id + '">Spool is finished</button> <button type="button" class="link" data-act="delete" data-id="' + s.id + '">Delete</button></p>'),
-      isNew ? "Add spool" : "Save", function () {
+      isNew ? "Add spool" : "Save", function (ev, another) {
         var left = val("f-left"), gross = val("f-gross");
         if (gross) { left = parseFloat(gross.replace(",", ".")) - s.tare_g; if (!(left >= 0)) return fail("That is less than the empty spool."); }
-        if (!isNew && !gross && left === String(s.remaining)) left = "";
+        if (!isNew && !another && !gross && left === String(s.remaining)) left = "";
         var values = {name: val("f-name") || short(val("f-preset")), preset: val("f-preset"), type: val("f-type"), color: "unset" in $("f-color").dataset ? "" : val("f-color"), full_g: val("f-full"), tare_g: val("f-tare"), remaining: left, in_use: !!slot, slot: slot || ""};
-        send(isNew ? {do: "add_spool", spools: [values]} : {do: "edit_spool", id: s.id, values: values});
+        if (another) { slot = slotOf(s); values.slot = slot || ""; values.in_use = !!slot; values.type = values.preset === s.preset ? s.type : ""; }
+        send(isNew || another ? {do: "add_spool", spools: [values]} : {do: "edit_spool", id: s.id, values: values});
       });
     if (pick) fill(src);
+    if (used) $("modal").querySelector("form").addEventListener("input", function () {      // a correction or another spool? Only the user knows
+      $("f-other").hidden = val("f-name") === s.name && val("f-preset") === s.preset && ("unset" in $("f-color").dataset || val("f-color").toUpperCase() === s.color); });
   }
   function moveSheet(job, line) {
     var j = S.jobs.find(function (x) { return x.id === job; }), l = j && j.lines[line]; if (!l) return;
     if (!active().length) return fail("Add a spool first.");
-    open("Which spool did this use?", '<p class="muted">' + esc(j.name) + ', ' + g(l.grams) + ' of ' + esc(short(l.preset) || l.type) + '</p><label for="m-spool">Spool</label><select id="m-spool">' + options(l.spool, "Choose a spool") + (l.spool ? "" : '<option value="new">A spool that is not listed yet</option>') + '</select>' +
+    open("Which spool did this use?", '<p class="muted">' + esc(j.name) + ', ' + g(l.grams) + ', sliced as ' + esc(short(l.preset) || l.type) + ' ' + dot(l.color) + '</p>' + chooser("m-spool", "Spool", active().concat(l.spool && spool(l.spool).retired ? [spool(l.spool)] : []), l.spool || "", l.spool ? "" : "A spool that is not listed yet") +
       '<div id="m-new" hidden><label for="m-left">Filament it had before this print (g)</label><input id="m-left" inputmode="decimal" value="1000"></div>', "Save", function () {
       if (!val("m-spool")) return fail("Choose a spool.");
       if (val("m-spool") === "new") return send({do: "track_line", id: job, line: line, remaining: val("m-left")});
@@ -1541,7 +1598,7 @@ PAGE = r"""<!DOCTYPE html>
   function stockSheet(slot) {
     var t = S.ams.find(function (x) { return x.slot === slot; });
     var fresh = t.empty ? "This only changes Spool Ledger. Set the filament on the Device page too." : "It keeps its weight and takes the colour set on the printer.";
-    open("Which spool is in " + slot + "?", '<label for="k-spool">Spool from stock</label><select id="k-spool">' + t.stock.map(function (id) { var s = spool(id); return '<option value="' + id + '">' + esc(s.name + ", " + g(s.remaining) + " left") + '</option>'; }).join("") + '</select>' +
+    open("Which spool is in " + slot + "?", chooser("k-spool", "Spool from stock", t.stock.map(spool), t.stock[0]) +
       '<p class="sub muted">' + fresh + '</p>', "Use this spool", function () { send({do: "put", id: val("k-spool"), slot: slot}); });
   }
   function whereSheet(s) {      // one press on a slot is all it takes
@@ -1574,7 +1631,7 @@ PAGE = r"""<!DOCTYPE html>
       '<li><b>A new spool of the same filament:</b> press <b>Edit</b> under its slot, then <b>New spool</b>.</li><li><b>Back to an older one of the same filament:</b> press <b>Move to AMS</b> next to it. Without an AMS, press <b>Use this one</b>.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
       '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> open it under Prints and press <b>Undo</b>.</li><li><b>It failed or you stopped it:</b> nothing to do. Each colour is charged only what it had used by the layer it stopped on. If the printer did not report the layer, you are asked for it.</li><li><b>That layer is wrong:</b> press <b>Change where it stopped</b>.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
       '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered.</li>' +
-      '<li>Prints started on the printer itself are not seen. Add them under Settings and tools, <b>Log use</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>Everything stays on this computer. <b>Save a backup</b> under Settings and tools makes a copy.</li></ul>' +
+      '<li>Prints started on the printer itself are not seen. Add them under Settings and tools, <b>Log use</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>A new name or colour also shows on past prints with that spool. If it is really another spool, press <b>Add as another spool</b> while you edit.</li><li>Everything stays on this computer. <b>Save a backup</b> under Settings and tools makes a copy.</li></ul>' +
       '<h3>Report a problem</h3><p>Tell us on GitHub, with a free account. ' + btn("report", "", "Report a problem", "link").replace("<button", '<button type="button"') + '</p>' +
       '<p class="sub muted">Spool Ledger is free. ' + btn("coffee", "", "Buy me a coffee", "link").replace("<button", '<button type="button"') + '</p>', "Close", close);
     $("modal").querySelector("[data-act=close]").remove(); $("modal").querySelector(".sheet").classList.add("wide");
@@ -1587,7 +1644,8 @@ PAGE = r"""<!DOCTYPE html>
   }
   function logSheet() {
     if (!active().length) return fail("Add a spool first.");
-    open("Log use by hand", '<label for="l-spool">Spool</label><select id="l-spool">' + options("", "Choose a spool") + '</select><label for="l-g">Used (g)</label><input id="l-g" inputmode="decimal"><label for="l-note">What for, optional</label><input id="l-note" maxlength="120">', "Deduct", function () {
+    open("Log use by hand", chooser("l-spool", "Spool", active(), "") + '<label for="l-g">Used (g)</label><input id="l-g" inputmode="decimal"><label for="l-note">What for, optional</label><input id="l-note" maxlength="120">', "Deduct", function () {
+      if (!val("l-spool")) return fail("Choose a spool.");
       send({do: "log", id: val("l-spool"), grams: val("l-g"), note: val("l-note")}); });
   }
   function partSheet(j) {
@@ -1609,6 +1667,8 @@ PAGE = r"""<!DOCTYPE html>
   }
   function fail(text) { var e = $("sheet-error"); if (sheet && e) e.textContent = text; else $("error").innerHTML = text ? '<p class="flag">' + esc(text) + '</p>' : ""; }
   document.addEventListener("click", function (ev) {
+    var box = ev.target.closest(".field"), row = ev.target.closest("[role=option]"), was = rolled();
+    if (row) return choose(was, row); if (was) unroll(was, false); if (box) return unroll(box, box !== was);
     var b = ev.target.closest("[data-act]"); if (!b || !S) return;
     var id = b.dataset.id, a = b.dataset.act, p; if (!sheet) { fail(""); saved = ""; }
     if (a === "report") linkSheet("report", "Report a problem", 'Problems are reported on GitHub, with a free account. The address holds the plugin\'s version, and nothing about your spools or prints.</p><p>No problem at all? ' + btn("works", "", "Tell us it works on your printer", "link").replace("<button", '<button type="button"'), REPORT);
@@ -1620,7 +1680,7 @@ PAGE = r"""<!DOCTYPE html>
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? free(t) : t.slot === id; }).map(function (t) {
       return {name: t.name, type: t.type, color: t.color, remaining: val("a-" + t.slot)}; })});
     else if (a === "confirm") send({do: "assign", id: id, line: +b.dataset.line, spool: b.dataset.spool});
-    else if (a === "swap") spoolSheet(null, id);
+    else if (a === "another") { fail(""); sheet(null, true); } else if (a === "swap") spoolSheet(null, id);
     else if (a === "fold") { unfolded[id] = b.getAttribute("aria-expanded") !== "true"; render(); } else if (a === "theme") send({do: "theme", value: id});
     else if (a === "track-line") send({do: "track_line", id: id, line: +b.dataset.line, remaining: val("w-" + id + "-" + b.dataset.line)});
     else if (a === "move") moveSheet(id, +b.dataset.line); else if (a === "ignore") send({do: "ignore", id: id, line: +b.dataset.line});
@@ -1631,7 +1691,12 @@ PAGE = r"""<!DOCTYPE html>
     else if (a === "retire" || a === "restore") send({do: "retire", id: id, value: a === "retire"}); else if (a === "delete") send({do: "delete_spool", id: id});
   });
   document.addEventListener("submit", function (ev) { ev.preventDefault(); if (sheet) { fail(""); sheet(); } });
-  document.addEventListener("keydown", function (ev) { if (ev.key === "Escape" && sheet) close(); });
+  document.addEventListener("mousedown", function (ev) { if (ev.target.closest("[role=option]")) ev.preventDefault(); });      // the field keeps the keyboard
+  document.addEventListener("mousemove", function (ev) { var row = ev.target.closest("[role=option]"); if (row && rolled()) choices(rolled()).forEach(function (r) { r.classList.toggle("at", r === row); }); });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") { if (rolled()) unroll(rolled(), false); else if (sheet) close(); return; }
+    if (ev.target.closest(".field")) chooserKey(ev, ev.target.closest(".field"));
+  });
   document.addEventListener("change", function (ev) {
     var t = ev.target;
     if (t.id === "f-color") colorSet(); else if (t.id === "m-spool") $("m-new").hidden = t.value !== "new"; else if (t.id === "low") send({do: "low", grams: t.value});
