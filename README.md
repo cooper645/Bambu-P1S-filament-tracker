@@ -7,7 +7,31 @@
   <img alt="The Spools tab, with the loaded spools, the ones in stock and the latest prints" src="docs/spools-tab.png">
 </picture>
 
-You need [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) 2.5.0 or newer. It's made for Bambu Lab printers with an AMS and tested on a P1S with a Mac. You don't need an account or a scale.
+You need [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) 2.5.0 or newer. It's made for Bambu Lab printers. See [which ones it works with](#works-with). You don't need an account or a scale.
+
+## Works with
+
+**Confirmed on a real printer**
+
+| Printer | AMS | Computer |
+|---|---|---|
+| Bambu Lab P1S | One AMS (first generation) | Mac |
+
+**Should work, not confirmed yet**
+
+| What | Why it should work |
+|---|---|
+| Bambu Lab P1P, P2S, X1, X1 Carbon, X1E, X2D, A1, A1 mini, A2L, H2S, H2D, H2D Pro and H2C | OrcaSlicer 2.5 sends prints to them the same way as to the P1S. A two-colour print sliced for each one gave the right weights. |
+| Two to four AMS units | Orca reports each unit and slot. This was tested with simulated printer data. |
+| AMS 2 Pro, AMS HT, AMS lite and the external spool | Orca lists their slots the same way. The AMS lite of the A2L is the least certain, because Orca handles it separately. |
+| Windows and Linux | The plugin has no Mac-only parts. The tab was opened in OrcaSlicer on Linux, but no print was sent from it. |
+
+**Can't count prints on its own**
+
+- **Printers of other brands.** OrcaSlicer 2.5 normally doesn't tell plugins when it sends them a print. The same goes for a Bambu Lab printer set to **Use 3rd-party print host**. You can still take the weight off by hand with **Log use**.
+- **Prints that OrcaSlicer didn't send**, such as those started on the printer, in Bambu Studio or in the Bambu Handy app.
+
+Does it work on yours? [Tell us in a short form](https://github.com/cooper645/spool-ledger/issues/new?template=works.yml), so it can move to the confirmed list. Doesn't it, or is your printer missing here? [Ask for it to be added](https://github.com/cooper645/spool-ledger/issues/new?template=printer.yml). That form asks for what we need to know, but we can't promise that every printer can be added. For both you need a free GitHub account, and anyone can read your answers.
 
 ## Set it up
 
@@ -34,12 +58,15 @@ After slicing, the line at the top of the tab says whether you have enough. If a
 |---|---|
 | Loaded a different filament or colour | **Track it** next to the slot. If you already track that spool, it is usually recognised. If not, press **It was in stock** and pick it. |
 | Loaded a new spool of the same filament and colour | **Edit** under the slot, then **New spool** |
-| Went back to an older spool of the same filament and colour | Open its line under **In stock** and press **Use this one** |
+| Loaded a spool you have in stock | **Move to AMS** next to it, then the slot |
+| Took a spool out | **Move to stock** under its slot |
 | Finished a spool | **Edit**, then **Spool is finished** |
 
 If the slot shows as empty, set its filament on the Device page first. Printers can't recognise most other brands on their own.
 
-A spool you take out moves to **In stock** and keeps its weight. To add a spool you haven't loaded yet, press **Add spool**. It's easier to wait until you load it, because then the material and colour are filled in for you.
+The two **Move** buttons only change Spool Ledger, not the printer. If you load a different filament, set it on the Device page too. Until you do, the slot shows what the printer still says.
+
+A spool in stock keeps its weight. To add a spool you haven't loaded yet, press **Add spool**. It's easier to wait until you load it, because then the material and colour are filled in for you.
 
 ### When a print goes wrong
 
@@ -61,7 +88,7 @@ If a print's colour doesn't clearly match one of your spools, nothing is taken o
 ## Questions
 
 **I have more than one AMS.**
-They're all shown: two side by side, and the third and fourth below them. The slots have the names Orca uses, so B2 is the second slot of your second AMS. An AMS HT and a filament on the external holder get their own box. This has only been tested with simulated printer data, so please [say so](https://github.com/cooper645/Bambu-P1S-filament-tracker/issues) if something looks wrong.
+They're all shown: two side by side, and the third and fourth below them. The slots have the names Orca uses, so B2 is the second slot of your second AMS. An AMS HT and a filament on the external holder get their own box. This has only been tested with simulated printer data, so please [say so](https://github.com/cooper645/spool-ledger/issues) if something looks wrong.
 
 **Can I switch between light and dark?**
 Yes, under **Settings and tools > Appearance**. **System** matches OrcaSlicer, which on a Mac follows the Mac's own setting.
@@ -82,7 +109,7 @@ Orca doesn't tell the plugin about those. Add the weight under **Settings and to
 Plugins can't see that choice. Press **Wrong spool?** on that print.
 
 **I have two identical spools.**
-Orca can't tell them apart. Prints use the one you used last until it is empty, then the other. **Use this one** switches.
+Orca can't tell them apart. Prints use the one you used last until it is empty, then the other. To switch, press **Move to AMS** next to the other one. Without an AMS, press **Use this one**.
 
 **Can I bring my weights over from Filament Inventory?**
 Yes, with **Settings and tools > Import** and its JSON export. Do that before **Track all**, so no spool is added twice.
@@ -94,7 +121,7 @@ Press **Settings and tools > Save a backup**. Orca asks whether the plugin may w
 Yes. Everything is saved on your computer, and the plugin never connects to the internet or your printer. A backup holds your print names, so think before you share one.
 
 **It still doesn't work.**
-[Report a problem](https://github.com/cooper645/Bambu-P1S-filament-tracker/issues/new?template=problem.yml) and say what the top of the tab says. Please don't attach Orca's log files or a backup, because they can hold details about your printer and prints.
+[Report a problem](https://github.com/cooper645/spool-ledger/issues/new?template=problem.yml) and say what the top of the tab says. Please don't attach Orca's log files or a backup, because they can hold details about your printer and prints.
 
 ## Support
 
@@ -108,7 +135,7 @@ Spool Ledger is free. If it saves you a failed print, you can [buy me a coffee](
 - **Stopped prints** are worked out from the G-code in the print file. When you send a print, the plugin adds up each filament layer by layer, the way Orca does, and uses the result only if it matches Orca's own totals. The layer the print stopped on comes from Orca's log, and the plugin counts half of that layer. This works for the last 10 prints, one plate at a time. Otherwise a percentage takes the same share off every colour.
 - **"Sent" is not "finished".** If a print stops while Orca is closed, it is corrected when Orca next connects to the printer, if the printer still reports it. Files stored on the printer without printing are listed but not taken off.
 
-**Tested so far:** two-filament tracking, choosing a spool, undo and swapping a spool on a P1S with a Mac. Saving a backup was tried in OrcaSlicer 2.5.3 on Linux. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Detecting a stopped print, the low-spool warning and more than one AMS have only been tested against a simulated Orca.
+**Tested so far:** two-filament tracking, choosing a spool, undo and swapping a spool on a P1S with a Mac. So were the low-spool warning, backup and restore. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Detecting a stopped print, moving spools with the buttons and more than one AMS have only been tested against a simulated Orca.
 
 ## Development
 

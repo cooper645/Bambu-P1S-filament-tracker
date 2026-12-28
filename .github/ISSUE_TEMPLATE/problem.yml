@@ -3,7 +3,7 @@ description: Something in Spool Ledger doesn't work or looks wrong
 body:
   - type: markdown
     attributes:
-      value: This page is public. Please don't attach Orca's log files or a Spool Ledger backup, because they can hold details about your printer and prints.
+      value: This page is public. Please don't attach Orca's log files or a Spool Ledger backup, because they can hold details about your printer and prints. If your printer isn't supported yet, use [Add my printer](https://github.com/cooper645/spool-ledger/issues/new?template=printer.yml) instead.
   - type: textarea
     id: problem
     attributes:

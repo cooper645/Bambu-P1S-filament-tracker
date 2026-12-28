@@ -1,0 +1,106 @@
+name: Add my printer
+description: Spool Ledger doesn't work with your printer yet, and you'd like it to
+title: "Add printer: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        These answers show what is missing for your printer. Asking doesn't guarantee that it can be added, because some parts depend on what OrcaSlicer shares with plugins.
+
+        **This page is public.** Please don't attach Orca's log files, print files or a Spool Ledger backup, and leave out serial numbers, access codes and network addresses. If a test file is needed later, we'll ask and explain how to make a safe one.
+  - type: input
+    id: printer
+    attributes:
+      label: Printer
+      description: The brand and the full model name.
+      placeholder: Creality K2 Plus
+    validations:
+      required: true
+  - type: dropdown
+    id: sending
+    attributes:
+      label: How do your prints get to the printer?
+      description: This matters most, because the plugin takes the weight off when Orca reports a print as sent.
+      options:
+        - Orca's Print button, with the printer on Orca's Device page
+        - Orca uploads to the printer's own web page, Klipper, OctoPrint or similar
+        - I save the file and carry it over on a card or USB stick
+        - Another app or website
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: unit
+    attributes:
+      label: Multi-spool unit, and how many
+      description: Write "none" if you load one spool at a time.
+      placeholder: 2 × CFS
+    validations:
+      required: true
+  - type: dropdown
+    id: fails
+    attributes:
+      label: What doesn't work?
+      description: Choose all that you have tried.
+      multiple: true
+      options:
+        - The loaded spools aren't listed, or are listed wrongly
+        - The weight doesn't come off when I send a print
+        - The wrong weight comes off
+        - A stopped print isn't corrected
+        - The warning for a spool that is too low doesn't show
+        - The Spools tab doesn't open
+        - I haven't tried it yet
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: What does the top of the Spools tab say?
+      description: Copy the words, including any message about your AMS. Write "not tried" if you haven't installed the plugin.
+    validations:
+      required: true
+  - type: dropdown
+    id: computer
+    attributes:
+      label: Computer
+      options:
+        - Mac
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: orca
+    attributes:
+      label: OrcaSlicer version
+      placeholder: 2.5.5
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Spool Ledger version
+      description: It's at the bottom left of the Spools tab.
+  - type: textarea
+    id: weights
+    attributes:
+      label: If the weight was wrong, what were the numbers?
+      description: For each filament, the grams Orca showed after slicing and the grams the plugin took off.
+      placeholder: "Black PLA: Orca 14.2 g, Spool Ledger 9.8 g"
+  - type: textarea
+    id: pictures
+    attributes:
+      label: Pictures, if the spools are listed wrongly
+      description: Drag in one picture of the filament area on Orca's Device page and one of the Spools tab. Crop them so that no printer name, serial number, address or camera picture shows.
+  - type: dropdown
+    id: testing
+    attributes:
+      label: Could you try a test version on your printer?
+      description: We can't test on printers we don't have, so this helps a lot.
+      options:
+        - "Yes"
+        - "Maybe"
+        - "No"
+    validations:
+      required: true

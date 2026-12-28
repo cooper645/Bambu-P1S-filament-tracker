@@ -1,0 +1,72 @@
+name: It works on my printer
+description: Tell others that Spool Ledger works with your printer and AMS
+title: "Works with: "
+body:
+  - type: markdown
+    attributes:
+      value: Thank you! This page is public, so please leave out serial numbers, access codes, Orca's log files and Spool Ledger backups.
+  - type: input
+    id: printer
+    attributes:
+      label: Printer
+      placeholder: Bambu Lab A1
+    validations:
+      required: true
+  - type: dropdown
+    id: ams
+    attributes:
+      label: AMS type
+      description: Choose all that you use.
+      multiple: true
+      options:
+        - AMS (first generation)
+        - AMS 2 Pro
+        - AMS HT
+        - AMS lite
+        - External spool only
+    validations:
+      required: true
+  - type: input
+    id: units
+    attributes:
+      label: How many AMS units?
+      placeholder: "1"
+  - type: dropdown
+    id: computer
+    attributes:
+      label: Computer
+      options:
+        - Mac
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: orca
+    attributes:
+      label: OrcaSlicer version
+      placeholder: 2.5.5
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Spool Ledger version
+      description: It's at the bottom left of the Spools tab.
+    validations:
+      required: true
+  - type: checkboxes
+    id: tried
+    attributes:
+      label: What worked?
+      description: Tick only what you have tried.
+      options:
+        - label: The Spools tab shows what is loaded
+        - label: A print took the right weight off the right spool
+        - label: A print with two or more colours did too
+        - label: A stopped print was charged only for what it used
+        - label: The warning for a spool that is too low
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything that didn't work, or that others should know?
