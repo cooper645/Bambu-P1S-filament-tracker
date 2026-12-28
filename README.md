@@ -1,13 +1,13 @@
 # 🧵 Spool Ledger
 
-**Know how much filament is left on every spool.** Spool Ledger is a free plugin for OrcaSlicer. Each time you send a print, it takes the filament that print needs off the right spool.
+**Know how much filament is left on every spool.** Spool Ledger is a free plugin for OrcaSlicer, made to be simple enough for anyone to pick up and use. Each time you send a print, it takes the filament that print needs off the right spool.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/spools-tab-dark.png">
   <img alt="The Spools tab, with the loaded spools, the ones in stock and the latest prints" src="docs/spools-tab.png">
 </picture>
 
-You need [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) 2.5.0 or newer. It's made for Bambu Lab printers. See [which ones it works with](#works-with). You don't need an account or a scale.
+You need [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) 2.5.0 or newer. It's made for Bambu Lab printers. See [which ones it works with](#works-with). You don't need a scale.
 
 ## Works with
 
@@ -37,14 +37,16 @@ Does it work on yours? [Tell us in a short form](https://github.com/cooper645/sp
 
 You do this once.
 
-1. **Download the plugin.** Open [spool_ledger_any.py](spool_ledger_any.py) and press the download button at the top right of the file.
-2. **Add it to OrcaSlicer.** Open **Plugins**, press **Browse plugins**, choose **Install local plugin**, and pick the file.
-3. **Switch it on.** Tick **Activate** and accept the permission request. It lets the plugin read the print files Orca prepares.
+1. **Find it.** In OrcaSlicer, sign in to Orca Cloud, which is free. Open **File > Plugins** and press **Install plugin**. The Plugin Hub opens in your browser.
+2. **Subscribe.** Search for **Spool Ledger**, open it and press **Subscribe**.
+3. **Switch it on.** Back in OrcaSlicer, press **Refresh**, tick **Activate** next to Spool Ledger, and accept the permission request. It lets the plugin read the print files Orca prepares.
 4. **Open the new Spools tab.** It takes you through three short steps: let Orca share your AMS, connect your printer, and track your spools. If a spool isn't full, type how many grams are left. A guess is fine.
 
 ![The three steps in the Spools tab](docs/first-start.png)
 
-When the top of the tab says **Tracking is on**, you're done.
+When the top of the tab says **Tracking is on**, you're done. More spools on a shelf? **Add several spools** puts them all in on one page.
+
+**Without an Orca Cloud account:** open [spool_ledger_any.py](spool_ledger_any.py) and press the download button at the top right of the file. Then open **File > Plugins**, press the arrow next to **Install plugin**, choose **Install local plugin** and pick the file. You then have to update it by hand.
 
 ## Use it
 
@@ -112,10 +114,10 @@ Orca doesn't tell the plugin about those. Add the weight under **Settings and to
 Plugins can't see that choice. Press **Wrong spool?** on that print.
 
 **I have two identical spools.**
-Orca can't tell them apart. Prints use the one you used last until it is empty, then the other. To switch, press **Move to AMS** next to the other one. Without an AMS, press **Use this one**.
+Orca can't tell them apart. Prints use the one you used last until it is empty, then the other one takes over. To switch sooner, press **Move to AMS** next to the other one. Without an AMS, press **Use this one**.
 
 **How do I back up my spools, or move to another computer?**
-Press **Settings and tools > Save a backup**. Orca asks whether the plugin may write that one file, so press **Yes**. The file goes to your Downloads folder. On the other computer, press **Restore** and choose it. A backup replaces the spools and prints that are there, after showing you what is in it, and you can undo that until you close Orca.
+Press **Settings and tools > Save a backup**. Orca asks whether the plugin may write that one file, so press **Yes**. The file goes to your Downloads folder. On the other computer, press **Restore** and choose it. Do the same if you installed the file by hand and now want the copy from the Plugin Hub, because Orca keeps their data apart. A backup replaces the spools and prints that are there, after showing you what is in it, and you can undo that until you close Orca.
 
 **Is my data private?**
 Yes. Everything is saved on your computer, and the plugin never connects to the internet or your printer. A backup holds your print names, so think before you share one.
@@ -148,7 +150,7 @@ python3 -m unittest discover -s tests
 ### Releasing
 
 1. Raise the version in `spool_ledger_any.py`, in the header and in `VERSION`, and merge that to `main`.
-2. Publish a GitHub release from `main` with the same version as its tag, such as `v0.5.0`. Its notes become the changelog.
+2. Publish a GitHub release from `main` with the same version as its tag, such as `v1.0.0`. Its notes become the changelog.
 
 `publish-orcacloud.yml` then runs the tests and sends the file to Orca Cloud. The version has to be higher than the one there. Pre-releases are not sent. The description and icon are edited on Orca Cloud.
 
