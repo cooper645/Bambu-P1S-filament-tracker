@@ -57,7 +57,8 @@ After slicing, the line at the top of the tab says whether you have enough. If a
 | What you did | What to press |
 |---|---|
 | Loaded a different filament or colour | **Track it** next to the slot. If you already track that spool, it is usually recognised. If not, press **It was in stock** and pick it. |
-| Loaded a new spool of the same filament and colour | **Edit** under the slot, then **New spool** |
+| Loaded a new roll of the same filament and colour | **Edit** under the slot, then **Add a roll**, and tick **Put it in A1 now** |
+| Bought a spare of a filament you already have | **Edit** next to it, then **Add a roll**. It takes over when the first one is empty or finished. |
 | Loaded a spool you have in stock | **Move to AMS** next to it, then the slot |
 | Took a spool out | **Move to stock** under its slot |
 | Finished a spool | **Edit**, then **Spool is finished** |
@@ -68,7 +69,7 @@ The two **Move** buttons only change Spool Ledger, not the printer. If you load 
 
 If you **Edit** a spool's name or colour, its past prints show the change too. If it's really another spool, press **Add as another spool** while you edit. The old one then keeps its name, weight and prints.
 
-A spool in stock keeps its weight. To add a spool you haven't loaded yet, press **Add spool**. It's easier to wait until you load it, because then the material and colour are filled in for you.
+A spool in stock keeps its weight. To add a spool you haven't loaded yet, press **Add spool**. For a whole shelf, press **Add several** there: one row for each filament and colour, and one button to add them all.
 
 ### When a print goes wrong
 
@@ -112,9 +113,6 @@ Plugins can't see that choice. Press **Wrong spool?** on that print.
 
 **I have two identical spools.**
 Orca can't tell them apart. Prints use the one you used last until it is empty, then the other. To switch, press **Move to AMS** next to the other one. Without an AMS, press **Use this one**.
-
-**Can I bring my weights over from Filament Inventory?**
-Yes, with **Settings and tools > Import** and its JSON export. Do that before **Track all**, so no spool is added twice.
 
 **How do I back up my spools, or move to another computer?**
 Press **Settings and tools > Save a backup**. Orca asks whether the plugin may write that one file, so press **Yes**. The file goes to your Downloads folder. On the other computer, press **Restore** and choose it. A backup replaces the spools and prints that are there, after showing you what is in it, and you can undo that until you close Orca.
