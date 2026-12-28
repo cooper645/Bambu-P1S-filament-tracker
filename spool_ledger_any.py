@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.9.0"
+# version = "1.0.0"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -48,7 +48,7 @@ from datetime import datetime
 
 import orca
 
-VERSION = "0.9.0"            # the same as in the header above
+VERSION = "1.0.0"            # the same as in the header above
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
@@ -1350,7 +1350,7 @@ PAGE = r"""<!DOCTYPE html>
   .dot { display: inline-block; flex: none; width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--sl-edge); vertical-align: -2px; }
   .dot.none { background: repeating-linear-gradient(45deg, transparent 0 3px, rgba(128,128,128,.6) 3px 4px); }
   .ams { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0 -18px; padding: 16px 0; }
-  .bay { text-align: center; padding: 0 8px; min-width: 0; } .bay + .bay { border-left: 1px solid var(--sl-soft); } .bay .name { min-height: 19px; }
+  .bay { text-align: center; padding: 0 8px; min-width: 0; } .bay + .bay { border-left: 1px solid var(--sl-soft); } .bay .name { min-height: 19px; } .long .bay .name { min-height: 38px; }
   .bay .at { color: var(--sl-muted); font-weight: 600; margin-bottom: 6px; } .bay .sub { min-height: 24px; padding-top: 2px; } .bay input { width: 66px; text-align: right; } .bay .weight { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.35; }
   .bay .acts { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 4px; margin-top: 6px; } .bay label { display: block; margin-top: 4px; }
   .ring { display: block; width: 128px; max-width: 100%; margin: 0 auto 8px; } .ring .flange { fill: var(--sl-flange); } .ring .track { fill: var(--sl-track); } .ring .fil { stroke: rgba(20,30,32,.5); } .ring .hub { fill: var(--sl-panel); } .ring text { fill: var(--orca-fg); font-size: 15px; font-weight: 700; text-anchor: middle; }
@@ -1541,7 +1541,7 @@ PAGE = r"""<!DOCTYPE html>
     var single = all.single.filter(function (t) { return !t.empty || t.slot.indexOf("External") !== 0; });
     if (single.length) small.push(panel(all.other, single, " single" + (single.length > 4 ? " many" : "")));
     return area(all.ams.length ? "In your AMS" : "On your printer", open.length > 1 ? btn("track-all", "", "Track all " + open.length, "main") : "",
-      (big ? '<div class="ams big">' + all.ams[0].trays.map(function (t) { return bay(t, true); }).join("") + '</div>' : "") + (small.length ? '<div class="units">' + small.join("") + '</div>' : ""));
+      (big ? '<div class="ams big' + (all.ams[0].trays.some(function (t) { return (t.spool ? called(spool(t.spool)) : t.name).length > 22; }) ? " long" : "") + '">' + all.ams[0].trays.map(function (t) { return bay(t, true); }).join("") + '</div>' : "") + (small.length ? '<div class="units">' + small.join("") + '</div>' : ""));
   }
   function panel(title, trays, cls) {
     return '<section class="unit' + (cls || "") + '"><h3>' + esc(title) + '</h3><div class="ams">' + trays.map(function (t) { return bay(t, false); }).join("") + '</div></section>';

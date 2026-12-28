@@ -141,7 +141,7 @@ Spool Ledger is free. If it saves you a failed print, you can [buy me a coffee](
 - **Stopped prints** are worked out from the G-code in the print file. When you send a print, the plugin adds up each filament layer by layer, the way Orca does, and uses the result only if it matches Orca's own totals. The layer the print stopped on comes from Orca's log, and the plugin counts half of that layer. This works for the last 10 prints, one plate at a time. Otherwise a percentage takes the same share off every colour.
 - **"Sent" is not "finished".** If a print stops while Orca is closed, it is corrected when Orca next connects to the printer, if the printer still reports it. Files stored on the printer without printing are listed but not taken off.
 
-**Tested so far:** two-filament tracking, choosing a spool, undo and swapping a spool on a P1S with a Mac. So were the low-spool warning, backup and restore. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Detecting a stopped print, moving spools with the buttons and more than one AMS have only been tested against a simulated Orca.
+**Tested so far:** two-filament tracking, choosing a spool, undo, swapping a spool and a stopped two-colour print on a P1S with a Mac. So were the low-spool warning, backup and restore. The stopped print was found on the layer the printer showed, and each colour was charged within 0.02 g of what a repeat of that slice says. The grams per colour were checked against prints sliced by OrcaSlicer 2.5.3. Moving spools with the buttons and more than one AMS have only been tested against a simulated Orca.
 
 ## Development
 
