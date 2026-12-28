@@ -67,6 +67,7 @@ LOG_TAILS = (1 << 20, 1 << 24)  # how much of the end of Orca's log to search, t
 PROFILES_KEPT = 10           # how many of the newest prints can still be charged by layer
 GCODE_CHUNK = 1 << 23
 HA_FILE = "home_assistant.json"
+HA_TOPICS = ("homeassistant/sensor/spool_ledger/+/config", "spool_ledger/+")
 HA_TIMEOUT = 2               # seconds Orca may wait for Home Assistant
 HA_PAUSE = 600               # seconds until the next try when it does not answer
 LOG_TOO_LOW = "Your AMS can't be shown yet because Orca's log level is too low. In Orca, open Help > " \
@@ -539,6 +540,7 @@ class Ledger:
         self.replaced = None      # what a restored backup took the place of, until Orca closes
         self.trays = []           # the slots as the printer last reported them
         self.data = self._load()
+        self.newer = self._find_newer_copy()      # (path, when it last changed, what is in it), until the user decides
 
     # -- storage --------------------------------------------------------------------------------
 
@@ -602,6 +604,32 @@ class Ledger:
                 pass
         return self._empty()
 
+    @staticmethod
+    def _last_change(data):
+        return max([job["at"] for job in data["jobs"]] + [max(s["base_at"], s["created_at"]) for s in data["spools"]], default=0)
+
+    def _find_newer_copy(self):
+        """Orca keeps the data of a removed plugin. So a copy that is installed again finds its own old spools, while the
+        ones in use are with the other copy. Only the user knows which are right."""
+        path = self._find_other_copy()
+        try:
+            data = self._read(path) if path else None
+            if data and data["spools"] and self._last_change(data) > self._last_change(self.data) + 1:
+                return path, self._last_change(data), contents(data)
+        except (OSError, ValueError, KeyError, TypeError, UserError):
+            pass
+        return None
+
+    def take_newer(self, take):
+        with self.lock:
+            if not self.newer:
+                raise UserError("There is no other copy to choose from.")
+            if take:
+                data = self._read(self.newer[0])
+                self._replace(data, self.data)
+                self.notice = f"The spools from the other copy are here now: {contents(data)}. Keep only one copy active, or prints are tracked twice."
+            self.newer = None
+
     def _find_other_copy(self):
         """Orca stores data per install, so moving from a local file to the plugin hub starts empty."""
         head = os.path.dirname(self.path)
@@ -647,7 +675,7 @@ class Ledger:
             if not self.replaced:
                 raise UserError("There is no restored backup to undo.")
             self._replace(self.replaced, None)
-            self.notice = "The spools you had before the backup are back."
+            self.notice = "The spools you had before are back."
 
     def _replace(self, data, replaced):
         old, self.data = self.data, data
@@ -1237,7 +1265,7 @@ class Ledger:
                                "current": len(twins) > 1 and self._current(twins) == spool["id"]})
             return {"spools": spools, "waiting": self.waiting(),
                     "jobs": jobs, "low_g": self.data["low_g"], "theme": self.data["theme"], "sort": self.data["sort"], "path": self.path, "notice": self.notice,
-                    "replaced": bool(self.replaced)}
+                    "replaced": bool(self.replaced), "newer": self.newer and {"at": self.newer[1], "holds": self.newer[2]}}
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1357,8 +1385,11 @@ def _mqtt_read(stream):
     raise ConnectionError("the connection was closed")
 
 
-def mqtt_publish(host, port, user, password, messages):
-    """Hand {topic: text} to an MQTT 3.1.1 broker, which keeps them. Returns once it has confirmed every one."""
+def mqtt_publish(host, port, user, password, messages, only=()):
+    """Hand {topic: text} to an MQTT 3.1.1 broker, which keeps them. Returns once it has confirmed every one.
+
+    `only` lists patterns of topics. Whatever the broker still keeps under them that is not in `messages` is removed.
+    """
     # Orca asks the user about every way out. An HTTPConnection is one question that names the host, also for a host
     # name, where a plain socket is several. Only its connection is used.
     link = http.client.HTTPConnection(host, port, timeout=HA_TIMEOUT)
@@ -1375,6 +1406,15 @@ def mqtt_publish(host, port, user, password, messages):
         if body[1]:
             raise UserError("Home Assistant did not accept that username and password." if body[1] in (4, 5)
                             else f"The MQTT broker refused the connection (code {body[1]}).")
+        if only:
+            link.sock.sendall(_mqtt_packet(0x82, b"\0\1" + b"".join(_mqtt_text(topic) + b"\0" for topic in only)) + _mqtt_packet(0xC0, b""))
+            kept = []
+            while kind != 0xD0:      # the answer to the ping comes after what the broker keeps
+                kind, body = _mqtt_read(stream)
+                if kind == 0x30:
+                    kept.append(body[2:2 + int.from_bytes(body[:2], "big")].decode())
+            link.sock.sendall(_mqtt_packet(0xA2, b"\0\2" + b"".join(map(_mqtt_text, only))))
+            messages = {**{topic: "" for topic in _settings_first(kept) if topic not in messages}, **messages}
         waiting = set()
         for number, (topic, text) in enumerate(messages.items(), 1):
             link.sock.sendall(_mqtt_packet(0x33, _mqtt_text(topic) + struct.pack("!H", number) + text.encode()))      # confirmed and kept
@@ -1386,6 +1426,11 @@ def mqtt_publish(host, port, user, password, messages):
         link.sock.sendall(_mqtt_packet(0xE0, b""))
     finally:
         link.close()
+
+
+def _settings_first(topics):
+    """An empty text removes a sensor. Its settings go before its figures, so that it never shows as unknown."""
+    return sorted(topics, key=lambda topic: not topic.endswith("/config"))
 
 
 def ha_messages(spools, low_g, slots, now):
@@ -1521,13 +1566,13 @@ class HomeAssistant:
         gone = [topic for topic in saved["sent"] if topic not in wanted]
         if not gone and set(changed) <= {"spool_ledger/changed"}:
             return
-        # An empty text removes a sensor. Its settings go first, so that it never shows as unknown.
-        self._publish(saved, {**{topic: "" for topic in sorted(gone, key=lambda t: not t.endswith("/config"))}, **changed})
+        # When connecting, clear out spools that another copy of the plugin, or an earlier connection, left behind.
+        self._publish(saved, {**{topic: "" for topic in _settings_first(gone)}, **changed}, HA_TOPICS if everything else ())
         self._save({**saved, "sent": digests, "slots": slots, "at": now})
 
-    def _publish(self, saved, messages):
+    def _publish(self, saved, messages, only=()):
         try:
-            mqtt_publish(saved["host"], saved["port"], saved["user"], saved["password"], messages)
+            mqtt_publish(saved["host"], saved["port"], saved["user"], saved["password"], messages, only)
         except PermissionError:
             self.paused_until = math.inf      # until the user presses a button: never ask over and over
             raise UserError("Orca did not allow the connection. Try again and choose Yes when it asks.") from None
@@ -1547,7 +1592,7 @@ class HomeAssistant:
             if not saved:
                 return ""
             try:
-                self._publish(saved, {topic: "" for topic in sorted(saved["sent"], key=lambda t: not t.endswith("/config"))})
+                self._publish(saved, {topic: "" for topic in _settings_first(saved["sent"])})
             except UserError:
                 text = "Home Assistant is disconnected. It could not be reached, so it still shows the last figures. To remove " \
                        "them, connect again and then press Disconnect."
@@ -1622,7 +1667,7 @@ PAGE = r"""<!DOCTYPE html>
   summary { cursor: pointer; font-weight: 600; } #more > summary { display: flex; align-items: center; gap: 11px; min-height: 48px; list-style: none; } #more > summary::-webkit-details-marker { display: none; } #more[open] > summary { border-bottom: 1px solid var(--sl-line); } #more[open] .chev { transform: rotate(90deg); }
   .set { display: flex; align-items: center; justify-content: space-between; gap: 8px 20px; flex-wrap: wrap; padding: 11px 0; border-bottom: 1px solid var(--sl-soft); } .set > :first-child { flex: 1; min-width: 200px; } .set input { width: 74px; text-align: right; }
   .seg { display: flex; border: 1px solid var(--sl-outline); border-radius: 6px; overflow: hidden; } .seg button, .seg button.quiet { border: 0; border-radius: 0; padding: 6px 15px; } .seg button + button, .seg button.quiet + button { border-left: 1px solid var(--sl-outline); } .seg button:focus-visible { outline-offset: -3px; }
-  .empty { padding: 10px 0; margin: 0; } .note button { margin-left: 8px; } .note.ok { border-left: 5px solid #16a34a; }
+  .empty { padding: 10px 0; margin: 0; } .note button { margin-left: 8px; } .note .bar button { margin: 8px 0 0; } .note.ok { border-left: 5px solid #16a34a; }
   .steps { list-style: none; margin: 0; padding: 0; } .steps li { display: flex; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--sl-soft); } .steps div > b { display: block; font-size: 14px; } .steps i { flex: none; width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid var(--sl-outline); display: grid; place-items: center; font-style: normal; font-weight: 700; }
   .steps .done div > b { font-weight: 400; color: var(--sl-muted); } .steps .now i { background: var(--orca-accent); border-color: var(--orca-accent); color: #fff; } .steps .done i { background: #16a34a; border-color: #16a34a; color: #fff; } .area .foot { margin: 0; padding: 11px 0; }
   .swap { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--sl-soft); border-radius: 8px; background: var(--sl-panel); }
@@ -1747,7 +1792,8 @@ PAGE = r"""<!DOCTYPE html>
       return '<div class="line"><span class="num">' + g(l.grams) + '</span>' + lineDot(l) + '<span>' + (s ? esc(s.name) + nth(s) : esc(short(l.preset) || l.type)) + '</span><span>' + (s ? "has " + g(s.remaining) : "no spool matches yet") + '</span></div>'; }).join("") : "");
   }
   function noticeHtml() {
-    return (S.notice ? '<div class="note">' + esc(S.notice) + (S.replaced ? btn("undo-restore", "", "Undo the restore") : "") + '</div>' : "") + (saved ? '<div class="note ok" role="status">' + esc(saved) + '</div>' : "");
+    return (S.newer ? '<div class="note"><b>Another copy of Spool Ledger on this computer has newer spools.</b><br>It holds ' + esc(S.newer.holds) + ', last changed: ' + esc(when(S.newer.at)) + '. If you use them, you can undo it until you close Orca.<div class="bar">' +
+      btn("newer", "yes", "Use the newer spools") + btn("newer", "no", "Keep these") + '</div></div>' : "") + (S.notice ? '<div class="note">' + esc(S.notice) + (S.replaced ? btn("undo-restore", "", "Undo") : "") + '</div>' : "") + (saved ? '<div class="note ok" role="status">' + esc(saved) + '</div>' : "");
   }
   function isNew() { return !S.spools.length && !S.jobs.length; }
   function guideHtml() {      // the first start: what is still missing, one step at a time
@@ -2097,6 +2143,7 @@ PAGE = r"""<!DOCTYPE html>
     else if (a === "copy-link") copyLink();
     else if (a === "coffee") linkSheet("coffee", "Buy me a coffee", "Spool Ledger is free. If it saves you a failed print, you can buy me a coffee. Scan the code with your phone:", COFFEE, '%QR%'); else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "many") manySheet(); else if (a === "many-more") manyMore(); else if (a === "many-drop") { b.closest(".many").remove(); if (!$("many").children.length) manyMore(); manyCount(); } else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
     else if (a === "ha") haSheet(); else if (a === "ha-off") send({do: "ha_off"}); else if (a === "ha-retry") send({do: "ha_retry"});
+    else if (a === "newer") send({do: "newer", value: id === "yes"});
     else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "restore-file") restoreSheet(); else if (a === "backup") { saved = ""; send({do: "backup"}); } else if (a === "undo-restore") send({do: "undo_restore"});
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? free(t) : t.slot === id; }).map(function (t) {
@@ -2313,6 +2360,9 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
                 ledger.restore(msg.get("text") or "")
             else:
                 ledger.undo_restore()
+            self._seen = ""
+        elif action == "newer":
+            ledger.take_newer(msg.get("value") is True)
             self._seen = ""
         elif action == "add_spool":
             ledger.add_spools(msg.get("spools") or [])

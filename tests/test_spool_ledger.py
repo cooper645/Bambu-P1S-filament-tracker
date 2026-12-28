@@ -953,6 +953,52 @@ class Storage(Case):
         self.assertEqual(self.left(black), 1000)
         self.assertIn("other installed copy", self.state()["notice"])
 
+    def reinstalled(self):
+        """The local copy, installed again after the hub copy was in use: it still has its own old file."""
+        self.add("Old")
+        hub = self.storage.parent / "_subscribed/user/uuid"
+        hub.mkdir(parents=True)
+        self.host = Host(hub)
+        self.state()
+        time.sleep(1.1)
+        self.add("New", RED)
+        self.host = Host(self.storage)
+        return self.state()
+
+    def names(self, state):
+        return [s["name"] for s in state["spools"]]
+
+    def test_an_old_copy_offers_the_newer_spools(self):
+        state = self.reinstalled()
+        self.assertEqual((self.names(state), state["newer"]["holds"]), (["Old"], "2 spools and 0 prints"))
+        state = self.host.page(do="newer", value=True)
+        self.assertEqual((self.names(state), state["newer"]), (["Old", "New"], None))
+        self.assertEqual(self.names(self.host.page(do="undo_restore")), ["Old"])
+
+    def test_the_old_spools_can_be_kept(self):
+        self.reinstalled()
+        state = self.host.page(do="newer", value=False)
+        self.assertEqual((self.names(state), state["newer"]), (["Old"], None))
+
+    def test_an_update_from_the_hub_keeps_the_spools(self):
+        """Orca replaces the plugin's own folder and leaves its data. This is a file as 1.0.0 wrote it."""
+        released = subprocess.run(["git", "show", "v1.0.0:spool_ledger_any.py"], cwd=PLUGIN.parent, capture_output=True)
+        if released.returncode:
+            self.skipTest("the released version is not in this checkout")
+        hub = self.storage.parent / "_subscribed/user/uuid"
+        hub.mkdir(parents=True)
+        old = self.root / "old/spool_ledger_any.py"
+        old.parent.mkdir()
+        old.write_bytes(released.stdout)
+        with mock.patch("fake_orca.PLUGIN", old):
+            self.host = Host(hub)
+        self.add("Black")
+        self.send([(1, BLACK, 13.75)])
+        before = self.state()
+        self.host = Host(hub)
+        after = self.state()
+        self.assertEqual((after["spools"], after["jobs"], after["notice"], after["newer"]), (before["spools"], before["jobs"], "", None))
+
 
 class Broker:
     """A small MQTT broker that keeps what it is sent, as Mosquitto does."""
@@ -996,6 +1042,18 @@ class Broker:
                         if not text:
                             del self.kept[topic]
                         link.sendall(b"\x40\x02" + body[end:end + 2])
+                    elif head == b"\x82":      # subscribe: everything that is kept, which is only the plugin's here
+                        link.sendall(b"\x90\x04" + body[:2] + b"\0\0")
+                        for topic, text in self.kept.items():
+                            packet, size = len(topic).to_bytes(2, "big") + topic.encode() + text.encode(), b""
+                            left = len(packet)
+                            while left > 127:
+                                size, left = size + bytes([left & 127 | 128]), left >> 7
+                            link.sendall(b"\x31" + size + bytes([left]) + packet)
+                    elif head == b"\xc0":
+                        link.sendall(b"\xd0\0")
+                    elif head == b"\xa2":
+                        link.sendall(b"\xb0\x02" + body[:2])
                     else:
                         break
 
@@ -1068,6 +1126,20 @@ class HomeAssistant(Case):
         self.assertEqual(self.host.page(do="ready")["ams"], [])
         self.add("Red", RED)
         self.assertEqual(self.broker.spool(black)["place"], "A1")
+
+    def test_another_copy_leaves_nothing_behind(self):
+        """A copy that was removed without disconnecting: its spools have other ids."""
+        old = self.add("Black")
+        self.connect()
+        hub = self.storage.parent / "_subscribed/user/uuid"
+        hub.mkdir(parents=True)
+        (hub / "spool_ledger.json").write_text('{"schema": 1, "spools": [], "jobs": []}')
+        self.host = Host(hub)
+        new = self.add("Black")
+        self.connect()
+        self.assertFalse([topic for topic in self.broker.kept if old in topic])
+        self.assertEqual(self.broker.spool(new)["left"], 1000)
+        self.assertEqual(len(self.broker.kept), 2 * 1 + 5)
 
     def test_wrong_login_or_address_is_not_kept(self):
         self.add("Black")

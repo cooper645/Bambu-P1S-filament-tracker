@@ -123,7 +123,7 @@ For a message on your phone, make an automation that starts when **Spool Ledger 
 - **Away from home:** this works if you can already open your Home Assistant from outside.
 - **After an update of the plugin,** OrcaSlicer may ask again if it may connect.
 - **If Home Assistant can't be reached,** tracking goes on, and the new figures are sent later. OrcaSlicer can pause for a moment while the plugin tries.
-- **More than one computer:** connect only one of them, because they would overwrite each other's totals.
+- **More than one computer:** connect only one of them. Home Assistant shows the spools of the copy that connected last.
 
 **Disconnect** removes the spools from Home Assistant again.
 
@@ -155,6 +155,9 @@ Orca can't tell them apart. Prints use the one you used last until it is empty, 
 
 **How do I back up my spools, or move to another computer?**
 Press **Settings and tools > Save a backup**. Orca asks whether the plugin may write that one file, so press **Yes**. The file goes to your Downloads folder. On the other computer, press **Restore** and choose it. Do the same if you installed the file by hand and now want the copy from the Plugin Hub, because Orca keeps their data apart. A backup replaces the spools and prints that are there, after showing you what is in it, and you can undo that until you close Orca.
+
+**I installed it a second way and see old spools.**
+OrcaSlicer keeps the spools of the Plugin Hub copy and of a copy installed by hand apart, also after you remove one. If the other copy has newer spools, the tab says so and offers to use them. Nothing is replaced until you choose. A normal update keeps your spools.
 
 **Is my data private?**
 Yes. Everything is saved on your computer, and the plugin never connects to your printer or to a service on the internet. Only if you connect Home Assistant, your spools go straight to the address you entered. Your prints are not sent. The connection is not encrypted, so use it on your own network. The login is kept unencrypted in a file of its own in OrcaSlicer's data folder, and it is never part of a backup. A backup holds your print names, so think before you share one.
