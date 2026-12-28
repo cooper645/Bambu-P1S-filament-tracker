@@ -2,9 +2,11 @@ import json
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import xml.etree.ElementTree as ET
@@ -950,6 +952,181 @@ class Storage(Case):
         self.host = Host(hub)
         self.assertEqual(self.left(black), 1000)
         self.assertIn("other installed copy", self.state()["notice"])
+
+
+class Broker:
+    """A small MQTT broker that keeps what it is sent, as Mosquitto does."""
+
+    def __init__(self, login=("ledger", "pässword"), port=0):
+        self.login, self.kept, self.connections = login, {}, 0
+        self.server = socket.create_server(("127.0.0.1", port))
+        self.port = self.server.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            try:
+                link = self.server.accept()[0]
+            except OSError:
+                return
+            self.connections += 1
+            with link, link.makefile("rb") as stream:
+                while head := stream.read(1):
+                    size = shift = 0
+                    while True:
+                        digit = stream.read(1)[0]
+                        size, shift = size | (digit & 127) << shift, shift + 7
+                        if digit < 128:
+                            break
+                    body = stream.read(size)
+                    if head == b"\x10":
+                        fields, at = [], 10
+                        while at < len(body):
+                            end = at + 2 + int.from_bytes(body[at:at + 2], "big")
+                            fields.append(body[at + 2:end].decode())
+                            at = end
+                        good = tuple(fields[1:]) == self.login
+                        link.sendall(b"\x20\x02\x00" + (b"\x00" if good else b"\x05"))
+                        if not good:
+                            break
+                    elif head == b"\x33":      # QoS 1, retained
+                        end = 2 + int.from_bytes(body[:2], "big")
+                        topic, text = body[2:end].decode(), body[end + 2:].decode()
+                        self.kept[topic] = text
+                        if not text:
+                            del self.kept[topic]
+                        link.sendall(b"\x40\x02" + body[end:end + 2])
+                    else:
+                        break
+
+    def spool(self, spool_id):
+        return json.loads(self.kept[f"spool_ledger/{spool_id}"])
+
+    def close(self):
+        self.server.shutdown(socket.SHUT_RDWR)      # wakes accept()
+        self.server.close()
+
+
+class HomeAssistant(Case):
+    def setUp(self):
+        super().setUp()
+        self.broker = Broker()
+        self.addCleanup(lambda: self.broker.close())
+        self.file = self.storage / "home_assistant.json"
+
+    def connect(self, **more):
+        return self.host.page(**{"do": "ha_on", "host": "127.0.0.1", "port": str(self.broker.port), "user": "ledger", "password": "pässword", **more})
+
+    def test_off_until_connected(self):
+        self.add("Black")
+        self.send([(1, BLACK, 13.75)])
+        self.assertEqual(self.host.page(do="ready")["ha"], {"on": False, "problem": ""})
+        self.assertEqual((self.host.asked, self.broker.connections, self.file.exists()), ([], 0, False))
+
+    def test_every_spool_arrives(self):
+        black, red = self.add("Black"), self.add("Red", RED, left=80)
+        state = self.connect()
+        self.assertTrue(state["done"] and state["ha"]["on"], state)
+        self.assertEqual(self.host.asked, ["127.0.0.1"])
+        self.assertEqual(self.broker.spool(black), {"name": "Black", "left": 1000, "place": "In stock", "material": "PETG", "color": BLACK, "shade": "Black",
+                                                    "full": 1000, "status": "OK"})
+        self.assertEqual(self.broker.spool(red)["status"], "Running low")
+        config = json.loads(self.broker.kept[f"homeassistant/sensor/spool_ledger/{red}/config"])
+        self.assertEqual((config["name"], config["state_topic"]), ("Red", f"spool_ledger/{red}"))
+        every = json.loads(self.broker.kept["spool_ledger/all"])
+        self.assertEqual((every["total"], every["low"], len(every["spools"])), (1080, ["Red"], 2))
+
+    def test_a_print_is_sent_and_nothing_else_connects(self):
+        black = self.add("Black")
+        self.connect()
+        before = self.broker.connections
+        for action in ("poll", "refresh", "ready"):
+            self.host.page(do=action)
+        self.host.page(do="theme", value="dark")
+        self.assertEqual(self.broker.connections, before)
+        self.send([(1, BLACK, 13.75)])
+        self.assertEqual(self.broker.spool(black)["left"], 986.25)
+        self.assertEqual(self.broker.connections, before + 1)
+        self.assertNotIn("Bracket", json.dumps(self.broker.kept))      # no print names
+
+    def test_finished_spool_disappears_and_edits_show(self):
+        black, red = self.add("Black"), self.add("Red", RED)
+        self.connect()
+        self.host.page(do="retire", id=black, value=True)
+        self.assertFalse([topic for topic in self.broker.kept if black in topic])
+        self.host.page(do="edit_spool", id=red, values={"name": "Ruby", "color": RED, "preset": SUNLU, "full_g": 1000, "tare_g": 0, "remaining": 500})
+        self.assertEqual((self.broker.spool(red)["name"], self.broker.spool(red)["left"]), ("Ruby", 500))
+
+    def test_the_slot_stays_known_after_a_restart(self):
+        self.report_ams(("A1", "PETG", BLACK))
+        black = self.add("Black")
+        self.connect()
+        self.assertEqual(self.broker.spool(black)["place"], "A1")
+        self.log.unlink()
+        self.host = Host(self.storage)
+        self.host.network.add("127.0.0.1")
+        self.assertEqual(self.host.page(do="ready")["ams"], [])
+        self.add("Red", RED)
+        self.assertEqual(self.broker.spool(black)["place"], "A1")
+
+    def test_wrong_login_or_address_is_not_kept(self):
+        self.add("Black")
+        for more, text in (({"password": "x"}, "username and password"), ({"host": " "}, "address"), ({"port": "x"}, "port"), ({"port": "1"}, "No answer")):
+            answer = self.connect(**more)
+            self.assertEqual(answer["type"], "error")
+            self.assertIn(text, answer["text"])
+        self.assertFalse(self.file.exists())
+        self.assertTrue(self.connect(host="http://127.0.0.1:8123/")["ha"]["on"])
+
+    def test_something_that_is_not_a_broker(self):
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def answer():
+            with server.accept()[0] as link:
+                link.recv(100)
+                link.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        threading.Thread(target=answer, daemon=True).start()
+        self.assertIn("No answer", self.connect(port=str(server.getsockname()[1]))["text"])
+
+    def test_saying_no_is_respected(self):
+        self.host.allow_network = False
+        self.assertIn("did not allow", self.connect()["text"])
+        self.assertFalse(self.file.exists())
+
+    def test_an_unreachable_broker_does_not_stop_tracking(self):
+        black = self.add("Black")
+        self.connect()
+        port = self.broker.port
+        self.broker.close()
+        time.sleep(0.05)
+        self.send([(1, BLACK, 10)])
+        self.assertEqual(self.left(black), 990)
+        self.assertIn("No answer", self.host.page(do="refresh")["ha"]["problem"])
+        self.broker = Broker(port=port)
+        self.host.page(do="refresh")
+        self.assertEqual(self.broker.connections, 0)      # it waits before it tries again
+        self.host.page(do="ha_retry")
+        self.assertEqual(self.host.posted[-1]["ha"]["problem"], "")
+        self.assertEqual(self.broker.spool(black)["left"], 990)
+
+    def test_the_password_stays_in_its_own_file(self):
+        self.add("Black")
+        state = self.connect()
+        self.assertNotIn("pässword", json.dumps(state, ensure_ascii=False))
+        self.assertNotIn("pässword", self.host.plugin.ledger.backup())
+        self.assertNotIn("pässword", (self.storage / "spool_ledger.json").read_text(encoding="utf-8"))
+        if os.name == "posix":
+            self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(self.connect(password="")["ha"]["on"])      # an empty field keeps it
+
+    def test_disconnect_takes_everything_away(self):
+        self.add("Black")
+        self.connect()
+        self.assertIn("gone from it", self.host.page(do="ha_off")["text"])
+        self.assertEqual((self.broker.kept, self.file.exists()), ({}, False))
+        self.add("Red", RED)
+        self.assertEqual(self.broker.kept, {})
 
 
 if __name__ == "__main__":
