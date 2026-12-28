@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "1.1.1"
+# version = "1.1.2"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -55,7 +55,7 @@ from datetime import datetime, timezone
 
 import orca
 
-VERSION = "1.1.1"            # the same as in the header above
+VERSION = "1.1.2"            # the same as in the header above
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
@@ -135,6 +135,10 @@ def color_name(color):
         return "Grey"
     if 15 <= hue * 360 < 45 and light < 0.4:
         return "Brown"
+    if 50 <= hue * 360 < 90 and light < 0.4:
+        return "Olive"
+    if 64 <= hue * 360 < 80 and light >= 0.4 and strength > 0.8:
+        return "Neon yellow"      # fluorescent yellow leans to green, but nobody calls it that
     for limit, name in ((15, "Red"), (42, "Orange"), (70, "Yellow"), (165, "Green"), (195, "Cyan"),
                         (255, "Blue"), (290, "Purple"), (345, "Pink"), (361, "Red")):
         if hue * 360 < limit:

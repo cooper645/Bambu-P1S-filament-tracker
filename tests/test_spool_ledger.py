@@ -788,6 +788,12 @@ class Spools(Case):
             state = self.host.page(do="retire", id=spool, value=True)
         self.assertEqual([s["roll"] for s in state["spools"]], [1, 2, 3, 0])                       # the last one left is just "Matte"
 
+    def test_everyday_names_of_colours(self):
+        for color, name in (("#6F7608", "Olive"), ("#6B7339", "Olive"), ("#808000", "Olive"), ("#C8F420", "Neon yellow"), ("#E4FF0D", "Neon yellow"),
+                            ("#FFF144", "Yellow"), ("#FFFF00", "Yellow"), ("#FDD835", "Yellow"), ("#9CCC2E", "Green"), ("#00F900", "Green"),
+                            ("#1F5A32", "Green"), ("#6B4226", "Brown"), ("#FFFFFF", "White"), ("#A8A9AD", "Grey"), ("#161616", "Black")):
+            self.assertEqual(self.host.module.color_name(color), name, color)
+
     def test_a_name_is_numbered_only_for_another_colour(self):
         state = self.many(("SUNLU PETG", "#3E9B35", 1000, 2, "Green"), ("SUNLU PETG", "#2E8B25", 1000, 2, "Green"))
         self.assertEqual([s["name"] for s in state["spools"]], ["SUNLU PETG Green"] * 2 + ["SUNLU PETG Green 2"] * 2)
