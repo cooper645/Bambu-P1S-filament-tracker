@@ -60,7 +60,7 @@ After slicing, the line at the top of the tab says whether you have enough. If a
 |---|---|
 | Loaded a different filament or colour | **Track it** next to the slot. If you already track that spool, it is usually recognised. If not, press **It was in stock** and pick it. |
 | Loaded a new roll of the same filament and colour | **Edit** under the slot, then **Add a roll**, and tick **Put it in A1 now** |
-| Bought a spare of a filament you already have | **Edit** next to it, then **Add a roll**. It takes over when the first one is empty or finished. |
+| Bought a spare of a filament you already have | **Edit** next to it, then **Add a roll**. Say how many you bought. A new one takes over when the first is empty or finished. |
 | Loaded a spool you have in stock | **Move to AMS** next to it, then the slot |
 | Took a spool out | **Move to stock** under its slot |
 | Finished a spool | **Edit**, then **Spool is finished** |
@@ -72,6 +72,10 @@ The two **Move** buttons only change Spool Ledger, not the printer. If you load 
 If you **Edit** a spool's name or colour, its past prints show the change too. If it's really another spool, press **Add as another spool** while you edit. The old one then keeps its name, weight and prints.
 
 A spool in stock keeps its weight. To add a spool you haven't loaded yet, press **Add spool**. For a whole shelf, press **Add several** there: one row for each filament and colour, and one button to add them all.
+
+Rolls of the same filament and colour share one line in the list. Press it to see each roll. They are called spool 1, spool 2 and so on, so you don't have to number the names yourself.
+
+**Sort by** puts the list in order of name, colour, type or what is running out first. Once you have eight or more filaments in stock, **Find a spool** appears next to it. You can type part of a name, a material or a colour, such as "olive".
 
 ### When a print goes wrong
 
