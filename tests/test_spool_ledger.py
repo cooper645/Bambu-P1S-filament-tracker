@@ -1245,5 +1245,72 @@ class HomeAssistant(Case):
         self.assertEqual(self.broker.kept, {})
 
 
+class Update(Case):
+    """The answer of Orca Cloud as OrcaCloudServiceAgent.cpp logs it."""
+
+    def setUp(self):
+        super().setUp()
+        self.id = self.host.module.PLUGIN_ID
+        self.host.storage = str(self.storage.parent / "_subscribed/user" / self.id)
+        os.makedirs(self.host.storage)
+
+    def cloud(self, version, *news, plugin=None, end="\n"):
+        answer = {"data": [{"id": "another", "name": "Other", "version": "9.9.9", "changelog": []},
+                           {"id": plugin or self.id, "name": "Spool Ledger", "version": version, "changelog": [
+                               {"id": "1", "plugin_id": plugin or self.id, "version": v, "changelog": text} for v, text in news]}],
+                  "not_found": []}
+        with open(self.log, "a", encoding="utf-8") as log:
+            log.write("[info]\t2026-12-28 16:00:01.000001[Thread 0x1]:" + json.dumps(answer, separators=(",", ":")) + end)
+
+    def update(self, action="refresh"):
+        return self.host.page(do=action)["update"]
+
+    def test_a_new_version_is_announced_with_the_notes_since_this_one(self):
+        self.assertIsNone(self.update())
+        mine = self.host.module.VERSION
+        self.cloud("99.10.0", (mine, "Mine"), ("99.9.0", "Ünder"), ("99.10.0", "- **New**\n- Things"), ("0.1.0", "Old"))
+        self.assertEqual(self.update("poll"), {"version": "99.10.0", "news": [
+            {"version": "99.10.0", "text": "- **New**\n- Things"}, {"version": "99.9.0", "text": "Ünder"}]})
+        self.assertIsNone(self.host.page(do="poll"))      # nothing new, so the page is left alone
+        self.cloud("99.11.0")                             # Refresh in the Plugins window
+        self.assertEqual(self.update("poll"), {"version": "99.11.0", "news": []})
+        self.assertEqual(self.host.asked, [])             # it never goes online
+
+    def test_this_version_and_older_ones_are_not(self):
+        self.cloud(self.host.module.VERSION)
+        self.assertIsNone(self.update())
+        self.cloud("0.9.0")
+        self.assertIsNone(self.update())
+
+    def test_other_lines_change_nothing(self):
+        self.cloud("99.0.0")
+        with open(self.log, "a", encoding="utf-8") as log:
+            log.write(f'[info]\t2026-12-28 16:00:02.000001[Thread 0x1]:get_plugin_download_url: {{"data":[{{"plugin_id":"{self.id}"}}]}}\n'
+                      f"[info]\tcut off {{\"data\":[{{\"id\":\"{self.id}\n[info]\t{{\"data\":[1,\"{self.id}\"]}}\n")
+        self.cloud("98.0.0-beta.1")
+        self.assertEqual(self.update()["version"], "99.0.0")
+
+    def test_a_line_that_is_still_being_written_is_read_later(self):
+        self.cloud("99.0.0", end="")
+        self.assertIsNone(self.update())
+        with open(self.log, "a", encoding="utf-8") as log:
+            log.write("\n")
+        self.assertEqual(self.update()["version"], "99.0.0")
+
+    def test_a_line_across_two_reads_and_two_files(self):
+        with mock.patch.object(self.host.module, "GCODE_CHUNK", 50):
+            self.cloud("99.0.0")
+            self.assertEqual(self.update()["version"], "99.0.0")
+            os.utime(self.log, (1, 1))
+            self.log = self.log.with_suffix(".1")
+            self.cloud("99.1.0")
+            self.assertEqual(self.update()["version"], "99.1.0")
+
+    def test_a_copy_installed_by_hand_says_nothing(self):
+        self.host.storage = str(self.storage)
+        self.cloud("99.0.0")
+        self.assertIsNone(self.update())
+
+
 if __name__ == "__main__":
     unittest.main()

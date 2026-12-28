@@ -159,6 +159,11 @@ Press **Settings and tools > Save a backup**. Orca asks whether the plugin may w
 **I installed it a second way and see old spools.**
 OrcaSlicer keeps the spools of the Plugin Hub copy and of a copy installed by hand apart, also after you remove one. If the other copy has newer spools, the tab says so and offers to use them. Nothing is replaced until you choose. A normal update keeps your spools.
 
+**How do I update?**
+When there is a new version, the top of the tab says so. Press **See what's new** to read what changed. Then open **File > Plugins** in OrcaSlicer, select **Spool Ledger** and press **Update**. OrcaSlicer doesn't let a plugin update itself. If **Activate** isn't ticked afterwards, tick it. Your spools stay as they are.
+
+OrcaSlicer looks for new versions when it starts, and when you press **Refresh** in that window. The message needs you to be signed in to Orca Cloud and subscribed to Spool Ledger, with **Log level** set to **info** as for the AMS. A copy installed by hand doesn't show it.
+
 **Is my data private?**
 Yes. Everything is saved on your computer, and the plugin never connects to your printer or to a service on the internet. Only if you connect Home Assistant, your spools go straight to the address you entered. Your prints are not sent. The connection is not encrypted, so use it on your own network. The login is kept unencrypted in a file of its own in OrcaSlicer's data folder, and it is never part of a backup. A backup holds your print names, so think before you share one.
 
@@ -175,6 +180,7 @@ Spool Ledger is free. If it saves you a failed print, you can [buy me a coffee](
 - **Spools** are matched by filament preset and colour. A slightly different shade still counts if only one spool fits. A spool added from the AMS gets its preset from the first print that fits.
 - **The AMS list** comes from Orca's own log, because OrcaSlicer 2.5 has no way for a plugin to ask for it. The plugin uses only the slot, material and colour. If an Orca update changes the log, the list goes away, the tab offers the filaments of your open project instead, and tracking keeps working.
 - **Stopped prints** are worked out from the G-code in the print file. When you send a print, the plugin adds up each filament layer by layer, the way Orca does, and uses the result only if it matches Orca's own totals. The layer the print stopped on comes from Orca's log, and the plugin counts half of that layer. This works for the last 10 prints, one plate at a time. Otherwise a percentage takes the same share off every colour.
+- **Updates** are read from Orca's log too. Orca asks Orca Cloud for your plugins when it starts and logs the answer, change notes included. The plugin doesn't go online for it.
 - **Home Assistant** gets the figures over MQTT, with its usual discovery messages. The broker keeps them, so they survive a restart of Home Assistant. The plugin only connects when a figure changed.
 - **"Sent" is not "finished".** If a print stops while Orca is closed, it is corrected when Orca next connects to the printer, if the printer still reports it. Files stored on the printer without printing are listed but not taken off.
 

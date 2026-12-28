@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "1.1.2"
+# version = "1.2.0"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -26,6 +26,11 @@ What Orca does not expose
     The filaments loaded in the AMS. Orca 2.5 has no call for them, but it writes them to its log
     whenever the printer reports, so read_ams() takes them from there. If that ever stops, only the list
     of AMS filaments disappears; tracking does not depend on it.
+
+How an update is found
+    Orca asks Orca Cloud for the user's plugins when it starts and logs the answer, change notes included. Updates
+    reads that, so the plugin itself never goes online for it. Orca has no call to install an update, so the page
+    says where to press.
 
 What leaves this computer
     Nothing, unless the user connects Home Assistant. Then the spools, and no prints, go straight to the MQTT
@@ -55,7 +60,8 @@ from datetime import datetime, timezone
 
 import orca
 
-VERSION = "1.1.2"            # the same as in the header above
+VERSION = "1.2.0"            # the same as in the header above
+PLUGIN_ID = "328e10b4-36ea-4b25-bd7b-baf0992a6126"      # on Orca Cloud, and the name of this copy's data folder if it came from there
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
@@ -537,6 +543,64 @@ def read_stop(storage, device_id):
     except (OSError, ValueError, TypeError) as error:
         print(f"Spool Ledger: could not read where the print stopped: {error}")
     return None, None
+
+
+# ---------------------------------------------------------------------------------------------------
+# Updates of this plugin
+# ---------------------------------------------------------------------------------------------------
+
+def version_key(version):
+    """(1, 2, 0) for '1.2.0', and None for anything else, pre-releases included."""
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(version).strip())
+    return tuple(map(int, match.groups())) if match else None
+
+
+class Updates:
+    """What Orca Cloud last told the running Orca about this plugin, taken from Orca's log."""
+
+    LINE = re.compile(rb"^\[info\][^\n{]*(\{[^\n]*" + PLUGIN_ID.encode() + rb"[^\n]*)$", re.MULTILINE)
+
+    def __init__(self):
+        self.read = {}        # log file -> how far it has been searched
+        self.latest = None    # {version, news}
+
+    def look(self, storage):
+        """Search what was added to the log since the last look."""
+        if os.path.basename(os.path.normpath(storage)) != PLUGIN_ID:
+            return      # installed from a file, so Orca does not update this copy
+        try:
+            for path in reversed(orca_logs(storage)):
+                with open(path, "rb") as handle:
+                    if handle.seek(0, os.SEEK_END) < self.read.get(path, 0):
+                        self.read[path] = 0
+                    handle.seek(self.read.get(path, 0))
+                    rest = b""
+                    while chunk := handle.read(GCODE_CHUNK):
+                        lines, newline, rest = (rest + chunk).rpartition(b"\n")
+                        self.read[path] = self.read.get(path, 0) + len(lines) + len(newline)
+                        if PLUGIN_ID.encode() in lines:
+                            for match in self.LINE.finditer(lines):
+                                self.latest = self._parse(match.group(1)) or self.latest
+        except OSError as error:
+            print(f"Spool Ledger: could not look for updates: {error}")
+
+    @staticmethod
+    def _parse(text):
+        try:
+            plugins = json.loads(text.decode("utf-8", "replace"))["data"]
+            mine = next(p for p in plugins if PLUGIN_ID in (p.get("uuid"), p.get("id")) and version_key(p.get("version")))
+            notes = [n for n in mine.get("changelog") or [] if version_key(n.get("version"))]
+            return {"version": mine["version"], "news": [{"version": n["version"], "text": str(n.get("changelog") or "")} for n in notes]}
+        except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
+            return None      # another line that names the plugin, such as a download
+
+    def view(self):
+        """The update the user can get, with the notes of every version since this one, or None."""
+        mine, latest = version_key(VERSION), self.latest and version_key(self.latest["version"])
+        if not latest or latest <= mine:
+            return None
+        news = [n for n in self.latest["news"] if mine < version_key(n["version"]) <= latest]
+        return {"version": self.latest["version"], "news": sorted(news, key=lambda n: version_key(n["version"]), reverse=True)}
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1663,6 +1727,8 @@ PAGE = r"""<!DOCTYPE html>
   /* Orca sets these for its own theme. They are only replaced when the user picked the other one here. */
   html[data-theme=light] { color-scheme: light; --orca-bg: #ffffff; --orca-fg: #262e30; --orca-border: #dbdbdb; --orca-accent: #009688; }
   html[data-theme=dark] { color-scheme: dark; --orca-bg: #2d2d31; --orca-fg: #efeff0; --orca-border: #4a4a51; --orca-accent: #00675b; }
+  .update { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; margin-top: 14px; padding: 9px 9px 9px 16px; border: 1px solid var(--sl-line); border-radius: 8px; background: var(--sl-panel); } .update .grow { min-width: 200px; }
+  .news { max-height: 38vh; overflow: auto; padding: 2px 14px 12px; border: 1px solid var(--sl-soft); border-radius: 8px; background: var(--sl-panel); overflow-wrap: anywhere; } .news p { margin: 6px 0; } .news h3:first-child { margin-top: 10px; }
   .status { margin-top: 18px; padding: 14px 16px; border: 1px solid var(--orca-border); border-left: 5px solid #ea580c; border-radius: 8px; }
   .status b { display: block; font-size: 15px; }
   .on { margin: 14px 0 0; color: var(--sl-muted); } .on b { color: var(--orca-fg); } .on i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #16a34a; margin-right: 8px; }
@@ -1733,7 +1799,7 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 (function () {
   "use strict";
-  var S = null, find = "", all = false, more = false, sheet = null, unfolded = {}, saved = "";
+  var S = null, find = "", all = false, more = false, sheet = null, unfolded = {}, saved = "", later = "";
   var $ = function (id) { return document.getElementById(id); };
   function esc(v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); }
   function g(v) { return (Math.round(v * 100) / 100).toLocaleString(undefined, {maximumFractionDigits: 2}) + " g"; }
@@ -1827,6 +1893,26 @@ PAGE = r"""<!DOCTYPE html>
   function noticeHtml() {
     return (S.newer ? '<div class="note"><b>Another copy of Spool Ledger on this computer has newer spools.</b><br>It holds ' + esc(S.newer.holds) + ', last changed: ' + esc(when(S.newer.at)) + '. If you use them, you can undo it until you close Orca.<div class="bar">' +
       btn("newer", "yes", "Use the newer spools") + btn("newer", "no", "Keep these") + '</div></div>' : "") + (S.notice ? '<div class="note">' + esc(S.notice) + (S.replaced ? btn("undo-restore", "", "Undo") : "") + '</div>' : "") + (saved ? '<div class="note ok" role="status">' + esc(saved) + '</div>' : "");
+  }
+  function updateHtml() {
+    var u = S.update; if (!u || later === u.version) return "";
+    return '<div class="update" role="status"><span class="grow"><b>Spool Ledger ' + esc(u.version) + ' is available.</b> <span class="muted">You have %VERSION%.</span></span>' + btn("later", "", "Later", "link") + btn("update", "", "See what\'s new", "main") + '</div>';
+  }
+  function notes(text) {      // release notes are Markdown: lists, bold and links are enough
+    var list = false, html = "";
+    text.split(/\r?\n/).forEach(function (line) {
+      var item = /^\s*[-*] +(.*)$/.exec(line), body = esc(item ? item[1] : line.replace(/^#+ +/, "").trim()).replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "$1");
+      if (!!item !== list) { html += item ? "<ul>" : "</ul>"; list = !!item; }
+      if (body) html += item ? "<li>" + body + "</li>" : "<p>" + body + "</p>";
+    });
+    return html + (list ? "</ul>" : "");
+  }
+  function updateSheet() {
+    var u = S.update; if (!u) return;
+    open("What\'s new in Spool Ledger", '<div class="news" tabindex="0" aria-label="Changes">' + (u.news.map(function (n) { return '<h3>' + esc(n.version) + '</h3>' + (notes(n.text) || '<p class="muted">No notes for this version.</p>'); }).join("") || '<p class="muted">No notes for this version.</p>') + '</div>' +
+      '<h3>To update</h3><ol><li>In Orca\'s menu, open <b>File > Plugins</b> and select <b>Spool Ledger</b>.</li><li>Press <b>Update</b>, next to <b>Latest Version</b>.</li><li>If <b>Activate</b> is not ticked afterwards, tick it. Orca may ask for permission again.</li></ol>' +
+      '<p class="sub muted">Your spools and prints stay as they are. Orca doesn\'t let a plugin update itself, so this takes a few presses there.</p>', "Close", close);
+    $("modal").querySelector("[data-act=close]").remove(); $("modal").querySelector(".sheet").classList.add("wide"); $("modal").querySelector("[type=submit]").focus();
   }
   function isNew() { return !S.spools.length && !S.jobs.length; }
   function guideHtml() {      // the first start: what is still missing, one step at a time
@@ -1993,7 +2079,7 @@ PAGE = r"""<!DOCTYPE html>
     document.documentElement.dataset.theme = S.theme;
     var y = window.scrollY, at = document.activeElement, jobs = all ? S.jobs : S.jobs.slice(0, 5), typed = {};
     document.querySelectorAll(".ask input, .bay input").forEach(function (e) { typed[e.id] = e.value; });
-    $("app").innerHTML = (isNew() ? guideHtml() : statusHtml()) + askHtml() + (isNew() && !S.ams.length ? "" : amsHtml()) + spoolsHtml() + (S.jobs.length ? area("Prints", S.jobs.length > 5 ? btn("all", "", all ? "Show fewer" : "Show all " + S.jobs.length, "link") : "", jobs.map(jobHtml).join("")) : "") + moreHtml();
+    $("app").innerHTML = updateHtml() + (isNew() ? guideHtml() : statusHtml()) + askHtml() + (isNew() && !S.ams.length ? "" : amsHtml()) + spoolsHtml() + (S.jobs.length ? area("Prints", S.jobs.length > 5 ? btn("all", "", all ? "Show fewer" : "Show all " + S.jobs.length, "link") : "", jobs.map(jobHtml).join("")) : "") + moreHtml();
     $("more").addEventListener("toggle", function () { more = this.open; });
     Object.keys(typed).forEach(function (k) { if ($(k)) $(k).value = typed[k]; });
     if (at && at.id && $(at.id) && $(at.id) !== at) { $(at.id).focus(); if (at.type === "text") $(at.id).setSelectionRange(at.selectionStart, at.selectionEnd); }
@@ -2174,7 +2260,7 @@ PAGE = r"""<!DOCTYPE html>
     if (a === "report") linkSheet("report", "Report a problem", 'Problems are reported on GitHub, with a free account. The address holds the plugin\'s version, and nothing about your spools or prints.</p><p>No problem at all? ' + btn("works", "", "Tell us it works on your printer", "link").replace("<button", '<button type="button"'), REPORT);
     else if (a === "works") linkSheet("works", "It works on my printer", "Your report helps others with the same printer. It is a short form on GitHub, with a free account, and anyone can read it. The address holds the plugin's version, and nothing about your spools or prints.", WORKS);
     else if (a === "copy-link") copyLink();
-    else if (a === "coffee") linkSheet("coffee", "Buy me a coffee", "Spool Ledger is free. If it saves you a failed print, you can buy me a coffee. Scan the code with your phone:", COFFEE, '%QR%'); else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "many") manySheet(); else if (a === "many-more") manyMore(); else if (a === "many-drop") { b.closest(".many").remove(); if (!$("many").children.length) manyMore(); manyCount(); } else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
+    else if (a === "coffee") linkSheet("coffee", "Buy me a coffee", "Spool Ledger is free. If it saves you a failed print, you can buy me a coffee. Scan the code with your phone:", COFFEE, '%QR%'); else if (a === "help") helpSheet(); else if (a === "update") updateSheet(); else if (a === "later") { later = S.update.version; render(); } else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "many") manySheet(); else if (a === "many-more") manyMore(); else if (a === "many-drop") { b.closest(".many").remove(); if (!$("many").children.length) manyMore(); manyCount(); } else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
     else if (a === "ha") haSheet(); else if (a === "ha-off") send({do: "ha_off"}); else if (a === "ha-retry") send({do: "ha_retry"});
     else if (a === "newer") send({do: "newer", value: id === "yes"});
     else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "restore-file") restoreSheet(); else if (a === "backup") { saved = ""; send({do: "backup"}); } else if (a === "undo-restore") send({do: "undo_restore"});
@@ -2324,6 +2410,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         self._seen = ""           # the last thing that proved tracking works
         self._problem = ""        # why the last slice or print could not be read
         self._ha = None
+        self._updates = Updates()
 
     def get_name(self):
         return "Spools"
@@ -2435,13 +2522,13 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             ledger.set_sort(msg.get("value"))
         elif action not in ("ready", "refresh", "poll", "ha_on", "ha_retry"):
             return
-        before = self._project, self._ams
+        before = self._project, self._ams, self._updates.view()
         self._look()
         if action == "ha_on":
             self.ha.connect(msg, *self._figures(self._state()))
         elif action == "ha_retry":
             self.ha.paused_until = 0.0
-        if action == "poll" and before == (self._project, self._ams) and not self.ha.due():
+        if action == "poll" and before == (self._project, self._ams, self._updates.view()) and not self.ha.due():
             return
         self._push(done=action not in ("ready", "refresh", "poll"))
 
@@ -2471,10 +2558,11 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         if seen is None or seen != self._log_seen:
             self._log_seen = seen
             self._ams = read_ams(storage)
+            self._updates.look(storage)
 
     def _push(self, done=False):
         state = self._state()
-        state["done"], state["ha"] = done, self.ha.view()
+        state["done"], state["ha"], state["update"] = done, self.ha.view(), self._updates.view()
         self.post_message(state)
         self.ha.update(*self._figures(state))      # last, because it can take a moment
         if self.ha.view() != state["ha"]:
