@@ -548,6 +548,25 @@ class Ams(Case):
             state = self.edit(spool, preset=preset)
             self.assertEqual(state["spools"][0]["type"], kind)
 
+    def test_a_spare_roll_takes_over(self):
+        self.report_ams(("A1", "PETG", "161616FF"))
+        first = self.track_all()["spools"][0]["id"]
+        self.edit(first, remaining=50)
+        state = self.host.page(do="add_roll", id=first, remaining="1000")
+        spare = state["spools"][1]
+        self.assertEqual((spare["name"], spare["color"], spare["type"], spare["remaining"]), ("Black PETG 2", BLACK, "PETG", 1000))
+        self.assertEqual(self.slots()["A1"], ("Black PETG", ""))
+        self.send([(1, BLACK, 50)])
+        self.assertEqual((self.left(first), self.slots()["A1"]), (0, ("Black PETG 2", "")))
+        self.send([(1, BLACK, 50)])
+        self.assertEqual((self.left(first), self.left(spare["id"])), (0, 950))
+        self.host.page(do="add_roll", id=spare["id"], remaining="900", slot="A1")
+        self.assertEqual(self.slots()["A1"], ("Black PETG 3", ""))
+        self.send([(1, BLACK, 900)])                        # also when the user put the empty one there
+        self.assertEqual(self.slots()["A1"], ("Black PETG 2", ""))
+        self.assertIn("is empty", self.host.page(do="put", id=first, slot="A1")["text"])
+        self.assertEqual(self.host.page(do="add_roll", id=first, remaining="full")["type"], "error")
+
     def test_a_moved_spool_can_be_finished_or_deleted(self):
         self.report_ams(("A1", "PETG", "161616FF"), ("A2", "", ""))
         for step in ({"do": "retire", "value": True}, {"do": "delete_spool"}):
@@ -564,13 +583,6 @@ class Ams(Case):
         blue = self.add("Blue", "#0B6CC4", preset="", type="PLA")
         self.host.page(do="put", id=blue, slot="A1")
         self.assertEqual(json.loads((self.storage / "spool_ledger.json").read_text())["slots"]["A1"]["spool"], blue)
-
-    def test_import_recognises_a_spool_added_from_the_ams(self):
-        self.report_ams(*self.LOADED)
-        self.track_all()
-        text = json.dumps({"materials": {SUNLU: {"remaining_g": 957}, "Other": 5}, "colors": {SUNLU: {"color": BLACK}}})
-        rows = self.host.page(do="import_preview", text=text)["rows"]
-        self.assertEqual([r["exists"] for r in rows], [True, False])
 
     def test_newest_report_counts(self):
         self.report_ams(*self.LOADED, noise=40000)          # more than the first look at the log covers
@@ -678,18 +690,25 @@ class Spools(Case):
         self.host.page(do="log", id=black, grams="12.5", note="Purge")
         self.assertEqual(self.left(black), 987.5)
 
-    def test_import(self):
-        text = json.dumps({"schema_version": 1, "materials": {
-            SUNLU: {"remaining_g": "957.00"}, "My refill": {"remaining_g": "1000.00"}},
-            "pending": {}, "unresolved": {}, "colors": {SUNLU: {"color": BLACK, "source": "orca"}}})
-        preview = self.host.page(do="import_preview", text=text)
-        self.assertEqual([(r["name"], r["color"], r["remaining"], r["exists"]) for r in preview["rows"]],
-                         [("SUNLU PETG", BLACK, 957, False), ("My refill", "", 1000, False)])
-        state = self.host.page(do="add_spool", spools=preview["rows"])
-        self.assertEqual([s["remaining"] for s in state["spools"]], [957, 1000])
-        self.assertTrue(self.host.page(do="import_preview", text=text)["rows"][0]["exists"])
-        for bad in ("nope", "[]", '{"materials": {}}', '{"materials": {"a": {"remaining_g": "?"}}}'):
-            self.assertEqual(self.host.page(do="import_preview", text=bad)["type"], "error")
+    def many(self, *rows):
+        return self.host.page(do="add_many", rows=[dict(zip(("name", "color", "remaining", "count", "shade", "type"), row)) for row in rows])
+
+    def test_several_spools_at_once(self):
+        state = self.many(("SUNLU  PETG", "#161616", "1000", "3", "Black"), ("SUNLU PETG", "#6b7339", "605,5", 1, "Olive"),
+                          ("Bambu Blue PLA Matte", "#0B6CC4", 640, "", "Blue"), ("Yellow PETG", "#FDF12B", 880, 1, "", "PETG"))
+        self.assertEqual([(s["name"], s["type"], s["remaining"]) for s in state["spools"]],
+                         [("SUNLU PETG Black", "PETG", 1000), ("SUNLU PETG Black 2", "PETG", 1000), ("SUNLU PETG Black 3", "PETG", 1000), ("SUNLU PETG Olive", "PETG", 605.5), ("Bambu Blue PLA Matte", "PLA", 640), ("Yellow PETG", "PETG", 880)])
+        self.assertEqual(len({s["id"] for s in state["spools"]}), 6)
+        self.send([(1, BLACK, 10)])                         # found by material and colour
+        self.assertEqual(sum(s["remaining"] for s in self.state()["spools"]), 5115.5)
+
+    def test_several_spools_are_added_together_or_not_at_all(self):
+        good = ("SUNLU PETG", BLACK, 1000)
+        for bad in (("", BLACK, 1000), ("SUNLU PETG", "", 1000), ("My favourite", BLACK, 1000), ("SUNLU PETG", BLACK, "full"),
+                    ("SUNLU PETG", BLACK, 1000, 0.5), ("SUNLU PETG", BLACK, 1000, 51)):
+            self.assertEqual(self.many(good, bad)["type"], "error", bad)
+        self.assertEqual(self.many()["type"], "error")
+        self.assertEqual(self.state()["spools"], [])
 
 
 class Backup(Case):

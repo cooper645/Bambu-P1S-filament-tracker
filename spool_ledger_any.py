@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "0.7.1"
+# version = "0.8.0"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -48,7 +48,7 @@ from datetime import datetime
 
 import orca
 
-VERSION = "0.7.1"            # the same as in the header above
+VERSION = "0.8.0"            # the same as in the header above
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
 SCHEMA = 1
@@ -358,35 +358,6 @@ def spool_name(item):
     """A name the user can live with: the preset without its printer part, else 'Black PETG'."""
     return item.get("preset", "").split(" @")[0].strip() or \
         f"{color_name(item['color'])} {item.get('type') or 'filament'}".strip()
-
-
-def parse_inventory_export(text):
-    """Rows from a Filament Inventory JSON export, which holds one balance per preset."""
-    try:
-        data = json.loads(text)
-    except ValueError:
-        raise UserError("That is not a JSON file.") from None
-    materials = data.get("materials") if isinstance(data, dict) else None
-    if not isinstance(materials, dict) or not materials:
-        raise UserError("No filaments found. Expected a Filament Inventory export with a \"materials\" list.")
-    colors = data.get("colors") if isinstance(data.get("colors"), dict) else {}
-    rows = []
-    for preset, entry in materials.items():
-        raw = entry.get("remaining_g") if isinstance(entry, dict) else entry
-        try:
-            remaining = to_grams(raw)
-        except UserError:
-            continue
-        color = colors.get(preset)
-        rows.append({
-            "preset": preset,
-            "name": preset.split(" @")[0].strip() or preset,
-            "color": norm_color(color.get("color") if isinstance(color, dict) else color),
-            "remaining": remaining,
-        })
-    if not rows:
-        raise UserError("The file has filaments, but none with a readable weight.")
-    return rows
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -847,6 +818,51 @@ class Ledger:
             self.save()
             return spools
 
+    def add_many(self, rows, project):
+        """The rows of the page's list for several spools: a filament, a colour, the weight and how many of them."""
+        spools = []
+        for row in rows:
+            name, color, kind = " ".join(str(row.get("name") or "").split())[:60], norm_color(row.get("color")), str(row.get("type") or "")
+            if not name:
+                raise UserError("Type a filament in each row, such as SUNLU PETG.")
+            if not color:
+                raise UserError(f'Choose a colour for "{name}".')
+            kind = kind or preset_type(name)
+            if not kind:
+                raise UserError(f'Add the material to "{name}", such as PLA, PETG, ABS or TPU. Prints are matched by it.')
+            try:
+                count = int(str(row.get("count") or 1).strip())
+            except ValueError:
+                count = 0
+            if not 1 <= count <= 50:
+                raise UserError(f'How many of "{name}" must be a number from 1 to 50.')
+            left = to_grams(row.get("remaining"), f'The weight of "{name}"')
+            preset = next((p["preset"] for p in project if spool_name(p).casefold() == name.casefold()), "")
+            shade = str(row.get("shade") or "")[:20] or color_name(color)      # so that six colours of one filament get six names
+            if not row.get("type") and shade.casefold() not in name.casefold():
+                name = f"{name} {shade}"
+            for _ in range(count):
+                spools.append({"name": self._free_name(name, spools), "preset": preset, "type": kind, "color": color, "remaining": left})
+        if not spools:
+            raise UserError("Fill in at least one row.")
+        return self.add_spools(spools)
+
+    def _free_name(self, name, new=()):
+        """The name itself, or with a number when a spool already has it: 'Black PETG 2'."""
+        taken = {s["name"].casefold() for s in [*self.data["spools"], *new]}
+        base = re.sub(r" \d{1,2}$", "", name)
+        if base.casefold() not in taken:
+            base = name
+        names = [name if base == name else base] + [f"{base} {n}" for n in range(2, len(taken) + 3)]
+        return next(n for n in names if n.casefold() not in taken)
+
+    def add_roll(self, spool_id, grams, slot):
+        """Another roll of a filament that is tracked already: a spare in stock, or in `slot`, whose spool goes to stock."""
+        with self.lock:
+            spool = self.spool(spool_id)
+            return self.add_spools([{**{k: spool[k] for k in ("preset", "type", "color", "full_g", "tare_g")},
+                                     "name": self._free_name(spool["name"]), "remaining": grams, "slot": slot, "in_use": bool(slot)}])
+
     def edit_spool(self, spool_id, values):
         with self.lock:
             spool = self.spool(spool_id)
@@ -865,6 +881,12 @@ class Ledger:
     def _twins(self, spool):
         return [s for s in self.data["spools"] if not s["retired"] and spool["color"]
                 and s["color"] == spool["color"] and self._same(s, spool)]
+
+    def _spare(self, spool):
+        """The roll that takes over from an empty one, or None."""
+        full = [s for s in self._twins(spool) if self.remaining(s) > 0] if self.remaining(spool) <= 0 else []
+        loaded = {pick["spool"] for pick in self.data["slots"].values()}
+        return next((s["id"] for s in full if s["id"] not in loaded), None)
 
     def _put_in_use(self, spool):
         for twin in self._twins(spool):
@@ -925,6 +947,8 @@ class Ledger:
                 del slots[tray["slot"]]
             elif tray["type"]:
                 pick["told"] = told
+            if spool and slots.get(tray["slot"]) is pick and self._spare(spool):
+                pick["spool"] = self._spare(spool)
         if json.dumps(slots) != before:
             self.save()
 
@@ -934,6 +958,8 @@ class Ledger:
             tray, spool, slots = self._tray(slot), self.spool(spool_id), self.data["slots"]
             if spool["retired"]:
                 raise UserError("That spool is marked as finished.")
+            if self.remaining(spool) <= 0 and any(self.remaining(s) > 0 for s in self._twins(spool)):
+                raise UserError(f'"{spool["name"]}" is empty. Press Edit and enter its weight first, or use the other roll.')
             seen = {**tray, "preset": ""}
             emptied = slot in slots and not slots[slot]["spool"]
             if tray["type"] and not emptied and not self._find(seen) \
@@ -1308,14 +1334,17 @@ PAGE = r"""<!DOCTYPE html>
   .sheet input:not([type=color]):not([type=checkbox]):not([type=file]), .sheet select, .sheet textarea { width: 100%; }
   .sheet input[type=color] { width: 52px; height: 30px; padding: 2px; } .sheet details { margin-top: 16px; }
   .sheet .bar { margin-top: 18px; justify-content: flex-end; }
-  .sheet label.pick { display: flex; gap: 8px; align-items: center; margin: 0; padding: 9px 0; font-size: 13px; border-bottom: 1px solid var(--sl-soft); }
+  .sheet label.pick { display: flex; gap: 8px; align-items: center; margin: 14px 0 0; font-size: 13px; color: var(--orca-fg); }
   .sheet.wide { width: 620px; } .sheet h3 { font-size: 13px; margin: 16px 0 4px; } .sheet ul, .sheet ol { margin: 0; padding-left: 20px; } .sheet li { margin: 4px 0; }
   .chooser { position: relative; } .field, .list [role=option] { display: flex; align-items: center; gap: 9px; min-height: 34px; padding: 5px 10px; cursor: default; user-select: none; -webkit-user-select: none; }
   .field { border: 1px solid var(--sl-outline); border-radius: 6px; } .field::after { content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0 2px; border: solid currentColor; border-width: 0 1.6px 1.6px 0; transform: rotate(45deg); } .field:focus-visible { outline: 2px solid var(--orca-accent); outline-offset: 1px; }
   .list { position: absolute; z-index: 2; left: 0; right: 0; top: 100%; margin-top: 4px; padding: 4px; overflow: auto; background: var(--orca-bg); border: 1px solid var(--sl-outline); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.28); } .list.up { top: auto; bottom: 100%; margin: 0 0 4px; }
-  .list [role=option] { border-radius: 5px; } .list .at { background: var(--sl-soft); } .list [aria-selected=true] .grow { font-weight: 600; } .chooser .grow { overflow-wrap: anywhere; } .dot.blank { visibility: hidden; }
+  .list [role=option] { border-radius: 5px; } .list .at { background: var(--sl-soft); } .list [aria-selected=true] .grow { font-weight: 600; } .chooser .grow { overflow-wrap: anywhere; } .dot.blank { visibility: hidden; } .dot.rainbow { background: conic-gradient(#e53935, #fdd835, #43a047, #1e88e5, #8e24aa, #e53935); }
+  .list.grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 390px; max-width: 80vw; right: auto; }
+  .many { display: grid; grid-template-columns: 138px minmax(0, 1fr) 72px 72px 24px; gap: 8px; align-items: center; margin-bottom: 8px; } .many.head { margin-bottom: 4px; font-size: 12px; color: var(--sl-muted); } .many input { min-height: 34px; } .many input:not([type=color]):not(:first-of-type) { text-align: right; }
+  .many button.link { text-decoration: none; padding: 4px; } .tray { display: flex; align-items: center; gap: 9px; padding: 0 10px; } .shade { position: relative; } .sheet .shade > input { position: absolute; left: 7px; top: 6px; width: 24px; height: 22px; min-height: 0; padding: 0; } .off { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   @media (max-width: 700px) { .units { grid-template-columns: minmax(0, 1fr); } .unit { width: 100% !important; } }
-  @media (max-width: 620px) { .big { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 18px; } .big .bay:nth-child(3) { border-left: 0; }
+  @media (max-width: 620px) { .many { grid-template-columns: minmax(0, 1fr) 72px 60px 24px; margin-bottom: 16px; } .many.head { display: none; } .many > [id$=-name] { grid-column: 1 / -1; grid-row: 1; } .big { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 18px; } .big .bay:nth-child(3) { border-left: 0; }
     .row { grid-template-columns: 12px 14px minmax(0, 1fr) 40px 70px 82px; } .row.put { grid-template-columns: 12px 14px minmax(0, 1fr) 40px 62px 106px; } .row .gauge { display: none; } .row.kid { padding-left: 20px; } .fold.job { grid-template-columns: 12px minmax(0, 1fr) auto 70px; } .fold.job .when { display: none; } }
 </style></head><body><main>
 <header>%ICON%<h1>Spool Ledger</h1><button class="quiet" data-act="help">How it works</button><button data-act="add">Add spool</button></header>
@@ -1338,14 +1367,17 @@ PAGE = r"""<!DOCTYPE html>
   function btn(act, id, text, cls) { return '<button class="' + (cls || "quiet") + '" data-act="' + act + '" data-id="' + esc(id) + '">' + text + '</button>'; }
   // A list to choose a spool from. The system's own lists cannot show a coloured circle. The choice is kept in a hidden field called `id`.
   function chooser(id, label, list, sel, extra) {
-    var none = '<span class="grow muted">Choose a spool</span>', now = none;
     var rows = list.map(function (s) {
       var at = slotOf(s), html = dot(s.color) + '<span class="grow">' + esc(s.name) + (at || s.retired ? ' <span class="muted">' + (at ? "in " + esc(at) : "finished") + '</span>' : "") + '</span><span class="num">' + g0(s.remaining) + ' left</span>';
       return {id: s.id, html: html, text: s.name}; }).concat(extra ? [{id: "new", html: '<span class="dot blank"></span><span class="grow">' + esc(extra) + '</span>', text: extra}] : []);
+    return '<label id="' + id + '-l">' + label + '</label>' + picker(id, rows, sel, "Choose a spool");
+  }
+  function picker(id, rows, sel, blank, columns) {
+    var now = '<span class="grow muted">' + blank + '</span>';
     rows.forEach(function (r) { if (r.id === sel) now = r.html; });
-    return '<label id="' + id + '-l">' + label + '</label><div class="chooser"><input type="hidden" id="' + id + '" value="' + esc(sel) + '">' +
+    return '<div class="chooser"><input type="hidden" id="' + id + '" value="' + esc(sel) + '">' +
       '<div id="' + id + '-box" class="field" role="combobox" tabindex="0" aria-haspopup="listbox" aria-expanded="false" aria-controls="' + id + '-list" aria-labelledby="' + id + '-l ' + id + '-box">' + now + '</div>' +
-      '<div id="' + id + '-list" class="list" role="listbox" aria-labelledby="' + id + '-l" hidden>' + rows.map(function (r, i) {
+      '<div id="' + id + '-list" class="list' + (columns ? " grid" : "") + '" data-columns="' + (columns || 1) + '" role="listbox" aria-labelledby="' + id + '-l" hidden>' + rows.map(function (r, i) {
         return '<div id="' + id + '-' + i + '" role="option" data-value="' + esc(r.id) + '" data-text="' + esc(r.text.toLowerCase()) + '" aria-selected="' + (r.id === sel) + '">' + r.html + '</div>'; }).join("") + '</div></div>';
   }
   function choices(box) { return [].slice.call(box.nextSibling.children); }
@@ -1365,7 +1397,8 @@ PAGE = r"""<!DOCTYPE html>
   }
   function rolled() { return document.querySelector(".field[aria-expanded=true]"); }
   function chooserKey(ev, box) {      // the same keys as a system list
-    var rows = choices(box), shown = rolled() === box, i = rows.findIndex(function (r) { return r.classList.contains("at"); }), to = {ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: rows.length - 1}[ev.key];
+    var rows = choices(box), shown = rolled() === box, i = rows.findIndex(function (r) { return r.classList.contains("at"); }), wide = +box.nextSibling.dataset.columns;
+    var to = {ArrowDown: i + wide, ArrowUp: i - wide, ArrowRight: wide > 1 ? i + 1 : undefined, ArrowLeft: wide > 1 ? i - 1 : undefined, Home: 0, End: rows.length - 1}[ev.key];
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
     if (ev.key === "Tab") { if (shown) unroll(box, false); return; }
     if (ev.key.length === 1 && ev.key !== " ") {      // typing a letter goes to the next spool that starts with it
@@ -1419,7 +1452,8 @@ PAGE = r"""<!DOCTYPE html>
       ["Track your spools", S.ams.length ? "Your filament is listed below. Type how many grams are left, or keep 1000 for a full spool. A guess is fine. Then press <b>" + (S.ams.filter(function (t) { return t.type; }).length > 1 ? "Track all" : "Track it") + "</b>." : "Your filament is listed here, ready to track."]];
     return noticeHtml() + area("Three steps to start", "", '<ol class="steps">' + steps.map(function (s, i) {
       return '<li class="' + (i < at ? "done" : i === at ? "now" : "") + '"' + (i === at ? ' aria-current="step"' : "") + '><i aria-hidden="true">' + (i < at ? "✓" : i + 1) + '</i><div><b>' + s[0] + '</b>' + (i < at ? "" : '<span class="muted step">' + s[1] + '</span>') + '</div></li>'; }).join("") + '</ol>' +
-      '<p class="muted foot">No AMS? Press <b>Add spool</b> instead. Moving from another computer? ' + btn("restore-file", "", "Restore a backup", "link") + '</p>');
+      '<div class="set"><div><b>Have more spools?</b><div class="sub muted">Add everything you own on one page, with or without an AMS.</div></div>' + btn("many", "", "Add several spools") + '</div>' +
+      '<p class="muted foot">Moving from another computer? ' + btn("restore-file", "", "Restore a backup", "link") + '</p>');
   }
   function statusHtml() {
     var s = S.status, plan = S.plan.length ? planText() : null, lows = active().filter(low).sort(function (a, b) { return !slotOf(a) - !slotOf(b) || a.remaining - b.remaining; });
@@ -1528,7 +1562,6 @@ PAGE = r"""<!DOCTYPE html>
       set("Running low", "Mark a spool when it has less than this left.", '<label><input id="low" type="number" min="0" aria-label="Running low, in grams" value="' + S.low_g + '"> g</label>') +
       set("Log use by hand", "For prints started on the printer itself.", btn("log", "", "Log use")) +
       set("Backup", "Copies your spools and prints to your Downloads folder. Orca asks you first.", '<span class="bar">' + btn("backup", "", "Save a backup") + btn("restore-file", "", "Restore") + '</span>') +
-      set("Filament Inventory", "Bring in spools from its export file.", btn("import", "", "Import")) +
       (old.length ? set("Finished spools", old.length > 1 ? old.length + " spools you marked as finished." : "1 spool you marked as finished.", btn("fold", "old", isOpen("old") ? "Hide" : "Show").replace("<button", '<button id="x-old" aria-expanded="' + isOpen("old") + '"')) +
         (isOpen("old") ? old.map(function (s) { return '<div class="line">' + dot(s.color) + '<span class="grow">' + esc(s.name) + '</span>' + btn("restore", s.id, "Bring back") + '</div>'; }).join("") : "") : "") +
       '<p class="sub muted foot">Saved on this computer only: ' + esc(S.path) + '</p></details>';
@@ -1563,7 +1596,7 @@ PAGE = r"""<!DOCTYPE html>
   }
   function spoolSheet(s, slot) {
     var isNew = !s, from = isNew ? sources() : [], pick = from.length, src = from.find(function (p) { return p.slot === slot; }) || from[0], used = !isNew && S.jobs.some(function (j) { return j.lines.some(function (l) { return l.spool === s.id; }); }); s = s || {name: "", preset: "", color: "", full_g: 1000, tare_g: 0};
-    open(isNew ? (slot ? "New spool in " + slot : "Add spool") : s.name, (!isNew && slotOf(s) ? '<div class="swap"><span class="grow">Put a new spool in ' + esc(slotOf(s)) + '?</span><button type="button" class="quiet" data-act="swap" data-id="' + esc(slotOf(s)) + '">New spool</button></div>' : "") + (pick ? '<label for="f-from">Filament</label><select id="f-from">' + from.map(function (p, i) {
+    open(isNew ? (slot ? "New spool in " + slot : "Add spool") : s.name, (!isNew ? '<div class="swap"><span class="grow">Have another roll of this filament?</span><button type="button" class="quiet" data-act="roll" data-id="' + s.id + '">Add a roll</button></div>' : "") + (isNew && !slot ? '<div class="swap"><span class="grow">More than one to add?</span><button type="button" class="quiet" data-act="many">Add several</button></div>' : "") + (pick ? '<label for="f-from">Filament</label><select id="f-from">' + from.map(function (p, i) {
         return '<option value="' + i + '"' + (p === src ? " selected" : "") + '>' + esc(p.label) + '</option>'; }).join("") + '<option value="">Another filament</option></select>' : '') +
       (isNew ? '<label for="f-left">Filament left now (g)</label><input id="f-left" inputmode="decimal" value="1000">' :
         '<label for="f-left">Filament left (g)</label><input id="f-left" inputmode="decimal" value="' + s.remaining + '">' + (s.tare_g ? '<label for="f-gross">Or weight on the scale, spool included (g)</label><input id="f-gross" inputmode="decimal">' : '')) +
@@ -1585,6 +1618,57 @@ PAGE = r"""<!DOCTYPE html>
     if (pick) fill(src);
     if (used) $("modal").querySelector("form").addEventListener("input", function () {      // a correction or another spool? Only the user knows
       $("f-other").hidden = val("f-name") === s.name && val("f-preset") === s.preset && ("unset" in $("f-color").dataset || val("f-color").toUpperCase() === s.color); });
+  }
+  // Common filament colours by name, so that nobody has to read a colour code. They only need to be near: the printer's own colour is taken over later.
+  var COLORS = [["Black", "#161616"], ["White", "#FFFFFF"], ["Grey", "#8E9089"], ["Silver", "#C0C5CA"], ["Beige", "#E8D9B5"], ["Brown", "#6B4226"], ["Red", "#D32F2F"], ["Orange", "#FF7A1A"], ["Gold", "#C9A227"], ["Yellow", "#FDD835"], ["Neon yellow", "#E4FF0D"], ["Lime", "#9CCC2E"],
+    ["Green", "#3E9B35"], ["Dark green", "#1F5A32"], ["Olive", "#6B7339"], ["Teal", "#0FA3A3"], ["Light blue", "#7CC4F0"], ["Blue", "#0B6CC4"], ["Navy", "#1B2A6B"], ["Purple", "#7B3FBF"], ["Magenta", "#D81B8C"], ["Pink", "#F48FB1"], ["Clear", "#E6EEF0"]];
+  var made = 0;
+  function manyRow(tray, name, left) {      // `tray` is a loaded filament that has no spool yet: its colour and material are known
+    var id = "n" + (made += 1), colors = COLORS.map(function (c) { return {id: c[1], html: dot(c[1]) + '<span class="grow">' + c[0] + '</span>', text: c[0]}; }).concat([{id: "other", html: '<span class="dot rainbow"></span><span class="grow">Another</span>', text: "Another"}]);
+    return '<div class="many" data-row="' + id + '"' + (tray ? ' data-type="' + esc(tray.type) + '" data-color="' + esc(tray.color) + '"' : "") + '>' +
+      (tray ? '<div class="tray">' + dot(tray.color) + '<span class="grow">In ' + esc(tray.slot) + '</span></div>' : '<div class="shade"><span id="' + id + '-color-l" class="off">Colour</span>' + picker(id + "-color", colors, "", "Choose", 3) + '<input type="color" id="' + id + '-own" aria-label="Your own colour" value="#808080" hidden></div>') +
+      '<input id="' + id + '-name" maxlength="60" aria-label="Filament" placeholder="Such as SUNLU PETG"' + (tray ? "" : ' list="kinds"') + ' value="' + esc(name) + '">' +
+      '<input id="' + id + '-left" inputmode="decimal" aria-label="Grams left on each" value="' + esc(left) + '">' +
+      (tray ? '<span class="right muted">1</span>' : '<input id="' + id + '-count" type="number" min="1" max="50" aria-label="How many" value="1">') +
+      '<button type="button" class="link" data-act="many-drop" aria-label="Remove this row" title="Remove this row">✕</button></div>';
+  }
+  function manyRows() {
+    return [].slice.call(document.querySelectorAll(".many[data-row]")).map(function (e) {
+      var id = e.dataset.row, color = val(id + "-color"), known = COLORS.find(function (c) { return c[1] === color; });
+      return {id: id, typed: "typed" in e.dataset, type: e.dataset.type || "", color: e.dataset.color || (color === "other" ? val(id + "-own") : color), shade: known ? known[0] : "", name: val(id + "-name"), remaining: val(id + "-left"), count: val(id + "-count") || 1};
+    });
+  }
+  function manyUsed() { return manyRows().filter(function (r) { return r.color || r.name && r.typed; }); }      // a new row starts with the name above it, which is not an answer yet
+  function manyCount() {
+    var n = manyUsed().reduce(function (t, r) { return t + (parseInt(r.count, 10) || 0); }, 0);
+    $("modal").querySelector("[type=submit]").textContent = n > 1 ? "Add " + n + " spools" : "Add spool";
+  }
+  function manyMore() {      // most shelves hold one filament in many colours, so the next row starts with the same one
+    var rows = manyRows().filter(function (r) { return !r.type; }), last = rows[rows.length - 1];
+    $("many").insertAdjacentHTML("beforeend", manyRow(null, last ? last.name : "", "1000"));
+    var id = $("many").lastElementChild.dataset.row; $(id + "-color-box").focus(); $(id + "-color-box").scrollIntoView({block: "nearest"}); manyCount();
+  }
+  function manySheet() {
+    var loaded = S.ams.filter(free), kinds = {}; S.project.map(function (p) { return p.preset; }).concat(S.presets).forEach(function (p) { kinds[short(p)] = 1; });
+    open("Add several spools", '<p class="muted">One row for each filament and colour. ' + (loaded.length ? "What is in your AMS is listed already. " : "") + 'A guess of the weight is fine.</p>' +
+      '<div class="many head" aria-hidden="true"><span>Colour</span><span>Filament</span><span>Left (g)</span><span>How many</span><span></span></div><div id="many">' +
+      loaded.map(function (t) { return manyRow(t, t.name, "1000"); }).join("") + manyRow(null, "", "1000") + '</div>' +
+      '<datalist id="kinds">' + Object.keys(kinds).map(function (k) { return '<option value="' + esc(k) + '">'; }).join("") + '</datalist>' +
+      '<p><button type="button" class="quiet" data-act="many-more">Add a row</button></p>', "Add spool", function () {
+      var rows = manyUsed(), bad = rows.find(function (r) { return !r.color || !r.name; });
+      if (!rows.length) return fail("Fill in at least one row.");
+      if (bad) { $(bad.id + (bad.color ? "-name" : "-color-box")).focus(); return fail(bad.color ? "Type which filament this is, such as SUNLU PETG." : 'Choose a colour for "' + bad.name + '".'); }
+      send({do: "add_many", rows: rows}); });
+    $("modal").querySelector(".sheet").classList.add("wide"); manyCount();
+    var first = $("many").lastElementChild.dataset.row; $(first + "-color-box").focus();
+  }
+  function rollSheet(s) {
+    var slot = slotOf(s);
+    open("Another roll of " + s.name, '<label for="r-left">Filament on the new roll (g)</label><input id="r-left" inputmode="decimal" value="' + (s.full_g || 1000) + '">' +
+      (slot ? '<label class="pick"><input type="checkbox" id="r-now"><span>Put it in ' + esc(slot) + ' now. The one there moves to stock.</span></label>' : "") +
+      '<p class="sub muted">It gets its own total and a number in its name. ' + (slot ? "Left in stock, it takes over in " + esc(slot) + " when the first roll is empty or finished." : "Prints use it when the first roll is empty or finished.") + '</p>', "Add roll", function () {
+      send({do: "add_roll", id: s.id, remaining: val("r-left"), slot: slot && $("r-now").checked ? slot : ""}); });
+    $("r-left").select();
   }
   function moveSheet(job, line) {
     var j = S.jobs.find(function (x) { return x.id === job; }), l = j && j.lines[line]; if (!l) return;
@@ -1626,9 +1710,9 @@ PAGE = r"""<!DOCTYPE html>
   }
   function helpSheet() {
     open("How it works", '<p>Spool Ledger keeps count of the filament on each spool. When you send a print, it takes the weight Orca worked out, purge included, off the spools you used.</p>' +
-      '<h3>Start</h3><ol><li>Open the Device page once, so Orca connects to your printer. Then come back here.</li><li>Your loaded filament is listed. If a spool is not full, type how many grams are left. A guess is fine.</li><li>Press <b>Track it</b>, or <b>Track all</b>. Now just print.</li></ol>' +
+      '<h3>Start</h3><ol><li>Open the Device page once, so Orca connects to your printer. Then come back here.</li><li>Your loaded filament is listed. If a spool is not full, type how many grams are left. A guess is fine.</li><li>Press <b>Track it</b>, or <b>Track all</b>. Now just print.</li><li>More spools on a shelf? Press <b>Add spool</b>, then <b>Add several</b>.</li></ol>' +
       '<h3>When you change a spool</h3><ul><li><b>Another filament or colour:</b> load it and set it on the Device page. It shows up here with Track it. The old spool moves to In stock and keeps its weight.</li><li><b>A spool you have in stock:</b> press <b>Move to AMS</b> next to it and choose the slot.</li><li><b>You took a spool out:</b> press <b>Move to stock</b> under its slot.</li>' +
-      '<li><b>A new spool of the same filament:</b> press <b>Edit</b> under its slot, then <b>New spool</b>.</li><li><b>Back to an older one of the same filament:</b> press <b>Move to AMS</b> next to it. Without an AMS, press <b>Use this one</b>.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
+      '<li><b>A new roll of the same filament:</b> press <b>Edit</b>, then <b>Add a roll</b>. It waits in stock as a spare, or goes in the slot right away.</li><li><b>Back to an older one of the same filament:</b> press <b>Move to AMS</b> next to it. Without an AMS, press <b>Use this one</b>.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
       '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> open it under Prints and press <b>Undo</b>.</li><li><b>It failed or you stopped it:</b> nothing to do. Each colour is charged only what it had used by the layer it stopped on. If the printer did not report the layer, you are asked for it.</li><li><b>That layer is wrong:</b> press <b>Change where it stopped</b>.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
       '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered.</li>' +
       '<li>Prints started on the printer itself are not seen. Add them under Settings and tools, <b>Log use</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>A new name or colour also shows on past prints with that spool. If it is really another spool, press <b>Add as another spool</b> while you edit.</li><li>Everything stays on this computer. <b>Save a backup</b> under Settings and tools makes a copy.</li></ul>' +
@@ -1655,16 +1739,6 @@ PAGE = r"""<!DOCTYPE html>
       (j.layers ? '<p class="sub muted">Each colour is charged what it had used by then, purge included.</p>' : ""), "Save", function () {
       send({do: "stop", id: j.id, layer: val("p-layer"), percent: val("p-pct")}); });
   }
-  function importSheet() {
-    open("Import from Filament Inventory", '<label for="i-file">Choose its JSON export</label><input id="i-file" type="file" accept=".json,application/json"><label for="i-text">Or paste the contents</label><textarea id="i-text" rows="6"></textarea>', "Continue", function () { send({do: "import_preview", text: val("i-text")}); });
-  }
-  function previewSheet(rows) {
-    open("Import spools", '<p class="muted">Untick any you no longer use. You can change weights afterwards.</p>' + rows.map(function (r, i) {
-      return '<label class="pick"><input type="checkbox" data-pick="' + i + '"' + (r.exists ? "" : " checked") + '>' + dot(r.color) + '<span class="grow" style="color:var(--orca-fg)">' + esc(short(r.preset)) + (r.exists ? ' <span class="muted">(already added)</span>' : '') + '</span><span class="num">' + g(r.remaining) + '</span></label>'; }).join(""), "Import", function () {
-      var picked = rows.filter(function (r, i) { return $("modal").querySelector('[data-pick="' + i + '"]').checked; });
-      if (!picked.length) return fail("Tick at least one spool.");
-      send({do: "add_spool", spools: picked}); });
-  }
   function fail(text) { var e = $("sheet-error"); if (sheet && e) e.textContent = text; else $("error").innerHTML = text ? '<p class="flag">' + esc(text) + '</p>' : ""; }
   document.addEventListener("click", function (ev) {
     var box = ev.target.closest(".field"), row = ev.target.closest("[role=option]"), was = rolled();
@@ -1674,13 +1748,13 @@ PAGE = r"""<!DOCTYPE html>
     if (a === "report") linkSheet("report", "Report a problem", 'Problems are reported on GitHub, with a free account. The address holds the plugin\'s version, and nothing about your spools or prints.</p><p>No problem at all? ' + btn("works", "", "Tell us it works on your printer", "link").replace("<button", '<button type="button"'), REPORT);
     else if (a === "works") linkSheet("works", "It works on my printer", "Your report helps others with the same printer. It is a short form on GitHub, with a free account, and anyone can read it. The address holds the plugin's version, and nothing about your spools or prints.", WORKS);
     else if (a === "copy-link") copyLink();
-    else if (a === "coffee") linkSheet("coffee", "Buy me a coffee", "Spool Ledger is free. If it saves you a failed print, you can buy me a coffee. Scan the code with your phone:", COFFEE, '%QR%'); else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
-    else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "import") importSheet(); else if (a === "restore-file") restoreSheet(); else if (a === "backup") { saved = ""; send({do: "backup"}); } else if (a === "undo-restore") send({do: "undo_restore"});
+    else if (a === "coffee") linkSheet("coffee", "Buy me a coffee", "Spool Ledger is free. If it saves you a failed print, you can buy me a coffee. Scan the code with your phone:", COFFEE, '%QR%'); else if (a === "help") helpSheet(); else if (a === "stock") stockSheet(id); else if (a === "add") spoolSheet(); else if (a === "many") manySheet(); else if (a === "many-more") manyMore(); else if (a === "many-drop") { b.closest(".many").remove(); if (!$("many").children.length) manyMore(); manyCount(); } else if (a === "edit") spoolSheet(spool(id)); else if (a === "close") close();
+    else if (a === "refresh") send({do: "refresh"}); else if (a === "log") logSheet(); else if (a === "restore-file") restoreSheet(); else if (a === "backup") { saved = ""; send({do: "backup"}); } else if (a === "undo-restore") send({do: "undo_restore"});
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? free(t) : t.slot === id; }).map(function (t) {
       return {name: t.name, type: t.type, color: t.color, remaining: val("a-" + t.slot)}; })});
     else if (a === "confirm") send({do: "assign", id: id, line: +b.dataset.line, spool: b.dataset.spool});
-    else if (a === "another") { fail(""); sheet(null, true); } else if (a === "swap") spoolSheet(null, id);
+    else if (a === "another") { fail(""); sheet(null, true); } else if (a === "roll") rollSheet(spool(id)); else if (a === "swap") spoolSheet(null, id);
     else if (a === "fold") { unfolded[id] = b.getAttribute("aria-expanded") !== "true"; render(); } else if (a === "theme") send({do: "theme", value: id});
     else if (a === "track-line") send({do: "track_line", id: id, line: +b.dataset.line, remaining: val("w-" + id + "-" + b.dataset.line)});
     else if (a === "move") moveSheet(id, +b.dataset.line); else if (a === "ignore") send({do: "ignore", id: id, line: +b.dataset.line});
@@ -1694,14 +1768,19 @@ PAGE = r"""<!DOCTYPE html>
   document.addEventListener("mousedown", function (ev) { if (ev.target.closest("[role=option]")) ev.preventDefault(); });      // the field keeps the keyboard
   document.addEventListener("mousemove", function (ev) { var row = ev.target.closest("[role=option]"); if (row && rolled()) choices(rolled()).forEach(function (r) { r.classList.toggle("at", r === row); }); });
   document.addEventListener("keydown", function (ev) {
-    if (ev.key === "Escape") { if (rolled()) unroll(rolled(), false); else if (sheet) close(); return; }
+    if (ev.key === "Escape") { if (rolled()) unroll(rolled(), false); else if (sheet && !($("many") && manyUsed().some(function (r) { return !r.type; }))) close(); return; }      // Escape does not throw away a list being filled in
     if (ev.target.closest(".field")) chooserKey(ev, ev.target.closest(".field"));
+    else if (ev.key === "Enter" && ev.target.matches("#many input:not([type=color])")) { ev.preventDefault(); manyMore(); }
   });
+  document.addEventListener("input", function (ev) { if (ev.target.closest("#many")) { if (/-name$/.test(ev.target.id)) ev.target.closest(".many").dataset.typed = ""; manyCount(); } });
   document.addEventListener("change", function (ev) {
     var t = ev.target;
-    if (t.id === "f-color") colorSet(); else if (t.id === "m-spool") $("m-new").hidden = t.value !== "new"; else if (t.id === "low") send({do: "low", grams: t.value});
+    if (t.closest("#many")) {
+      if (/-color$/.test(t.id)) { var own = $(t.id.replace(/color$/, "own")); own.hidden = t.value !== "other"; if (!own.hidden) own.click(); else $(t.id.replace(/color$/, "name")).focus(); }
+      manyCount();
+    } else if (t.id === "f-color") colorSet(); else if (t.id === "m-spool") $("m-new").hidden = t.value !== "new"; else if (t.id === "low") send({do: "low", grams: t.value});
     else if (t.id === "f-from") { if (t.value) fill(sources()[+t.value]); else { $("f-preset").value = ""; $("f-name").value = ""; $("f-type").value = ""; $("modal").querySelector("details").open = true; $("f-preset").focus(); } }
-    else if ((t.id === "i-file" || t.id === "b-file") && t.files[0]) { var r = new FileReader(), kind = t.id.charAt(0); r.onload = function () { $(kind + "-text").value = r.result; send({do: kind === "i" ? "import_preview" : "restore_preview", text: r.result}); }; r.onerror = function () { fail("That file could not be read. Paste its contents instead."); }; r.readAsText(t.files[0]); }
+    else if (t.id === "b-file" && t.files[0]) { var r = new FileReader(); r.onload = function () { $("b-text").value = r.result; send({do: "restore_preview", text: r.result}); }; r.onerror = function () { fail("That file could not be read. Paste its contents instead."); }; r.readAsText(t.files[0]); }
   });
   // Filaments may have changed in Orca while this tab was hidden.
   function refresh() { if (!document.hidden && S && !sheet) send({do: "refresh"}); }
@@ -1710,7 +1789,7 @@ PAGE = r"""<!DOCTYPE html>
   setInterval(function () { if (!document.hidden && S && !sheet) send({do: "poll"}); }, 4000);
   orca.onMessage(function (m) {
     if (m.type === "state") { S = m; if (m.done) { close(); fail(""); } render(); }
-    else if (m.type === "preview") previewSheet(m.rows); else if (m.type === "backup") confirmSheet(m);
+    else if (m.type === "backup") confirmSheet(m);
     else if (m.type === "saved") { saved = m.text; fail(""); render(); window.scrollTo(0, 0); }
     else if (m.type === "opened") { if ($("a-done")) $("a-done").textContent = m.text; }
     else if (m.type === "error") { if (!S) $("app").innerHTML = ""; fail(m.text); }
@@ -1851,12 +1930,6 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
 
     def _handle(self, msg):
         action, item, ledger = msg.get("do"), msg.get("id"), self.ledger
-        if action == "import_preview":
-            rows = parse_inventory_export(msg.get("text") or "")
-            for row, known in zip(rows, ledger.matched(rows)):
-                row["exists"] = known["spool"] is not None
-            self.post_message({"type": "preview", "rows": rows})
-            return
         if action == "restore_preview":
             data, saved_at = read_backup(msg.get("text") or "")
             self.post_message({"type": "backup", "text": msg["text"], "holds": contents(data), "saved_at": saved_at,
@@ -1876,6 +1949,10 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             self._seen = ""
         elif action == "add_spool":
             ledger.add_spools(msg.get("spools") or [])
+        elif action == "add_roll":
+            ledger.add_roll(item, msg.get("remaining"), msg.get("slot") or "")
+        elif action == "add_many":
+            ledger.add_many(msg.get("rows") or [], self._project[0])
         elif action == "edit_spool":
             ledger.edit_spool(item, msg["values"])
         elif action == "use":
