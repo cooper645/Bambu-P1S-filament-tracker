@@ -112,6 +112,96 @@ class Printing(Case):
         self.send([(1, BLACK, 20), (3, RED, 5.5)])
         self.assertEqual((self.left(black), self.left(red)), (980, 994.5))
 
+    def test_filaments_from_one_spool_are_one_line(self):
+        """Items copied from another plate bring their own project filaments, though the same spools print them."""
+        black, red = self.add("Black"), self.add("Red", RED, GENERIC)
+        self.send([(1, BLACK, 106.24), (2, RED, 1.22), (3, BLACK, 1.34), (4, RED, 1.1)])
+        job = self.state()["jobs"][0]
+        self.assertEqual([(l["spool"], l["grams"], l["used"], [p["slot"] for p in l["parts"]]) for l in job["lines"]],
+                         [(black, 107.58, 107.58, [1, 3]), (red, 2.32, 2.32, [2, 4])])
+        self.assertEqual(self.texts().count("from Black"), 1)
+        self.assertIn("107.58 g from Black", self.texts())
+        self.assertEqual([l["grams"] for l in self.host.plugin.ledger.data["jobs"][0]["lines"]], [106.24, 1.22, 1.34, 1.1])
+        self.host.page(do="fraction", id=job["id"], value=0.5)
+        self.assertEqual((self.left(black), self.left(red)), (946.21, 998.84))
+        self.host.page(do="fraction", id=job["id"], value=0)
+        self.assertEqual((self.left(black), self.left(red)), (1000, 1000))
+
+    def test_a_combined_line_moves_whole_or_in_part(self):
+        black, other = self.add("Black"), self.add("Other", "#00FF00", GENERIC)
+        self.send([(1, BLACK, 20), (3, BLACK, 5)])
+        job = self.state()["jobs"][0]["id"]
+        self.host.page(do="assign", id=job, line=[0, 1], spool=other)
+        self.assertEqual((self.left(black), self.left(other)), (1000, 975))
+        self.host.page(do="assign", id=job, line=1, spool=black)
+        self.assertEqual((self.left(black), self.left(other)), (995, 980))
+        self.assertEqual([[p["line"] for p in l["parts"]] for l in self.state()["jobs"][0]["lines"]], [[0], [1]])
+        self.host.page(do="assign", id=job, line=1, spool=other)
+        self.assertEqual(len(self.state()["jobs"][0]["lines"]), 1)
+        self.assertEqual(self.host.page(do="assign", id=job, line=[0, 9], spool=black)["type"], "error")
+        self.assertEqual(self.left(other), 975)
+
+    def test_a_combined_line_names_a_part_sliced_in_another_colour(self):
+        black = self.add("Black")
+        self.send([(1, BLACK, 20), (2, "#8F9389", 1.34), (3, "#202020", 2)])
+        self.host.page(do="assign", id=self.state()["jobs"][0]["id"], line=1, spool=black)
+        line, = self.state()["jobs"][0]["lines"]
+        self.assertEqual([p["other"] for p in line["parts"]], ["", "Grey", ""])
+
+    def test_a_combined_line_without_a_spool(self):
+        yellow = self.add("Yellow", "#FFFF00")
+        self.send([(1, BLACK, 20), (3, BLACK, 5)])
+        self.assertEqual(self.texts().count("Did the 25 g of"), 1)
+        self.host.notes[-1][2]()
+        self.assertEqual(self.left(yellow), 975)
+        self.send([(1, RED, 20), (3, RED, 5)])
+        job = self.state()["jobs"][0]["id"]
+        self.host.page(do="fraction", id=job, value=0)      # an undone print no longer waits for a spool
+        self.host.page(do="track_line", id=job, line=[0, 1], remaining=500)
+        self.assertEqual([len(l["parts"]) for l in self.state()["jobs"][0]["lines"]], [2])
+        self.host.page(do="fraction", id=job, value=1)
+        self.assertEqual(self.state()["spools"][-1]["remaining"], 475)
+
+    def test_parts_before_and_after_a_new_weight_stay_apart(self):
+        black, other = self.add("Black"), self.add("Other", "#00FF00", GENERIC)
+        self.send([(1, BLACK, 20), (2, "#00FF00", 5)])
+        self.host.page(do="edit_spool", id=black, values={"name": "Black", "preset": SUNLU, "color": BLACK, "remaining": 900})
+        job = self.state()["jobs"][0]
+        self.host.page(do="assign", id=job["id"], line=1, spool=black)
+        lines = self.state()["jobs"][0]["lines"]
+        self.assertEqual([(l["spool"], l["grams"], l["settled"]) for l in lines], [(black, 20, True), (black, 5, False)])
+        self.assertEqual((self.left(black), self.left(other)), (895, 1000))
+
+    def test_a_swap_for_one_print_is_not_remembered(self):
+        """The project was grey, but another AMS slot was picked while sending it."""
+        grey, silver = "#8E9089", self.add("Silver", "#A8A9AD", GENERIC)
+        self.add("Black")
+        self.send([(1, grey, 20)])
+        self.send([(1, grey, 5)])
+        newest, oldest = [job["id"] for job in self.state()["jobs"]]
+        self.host.page(do="assign", id=oldest, line=0, spool=silver, once=True)
+        self.assertEqual(self.left(silver), 980)
+        waiting, = self.state()["waiting"]                      # the other print is a question of its own
+        self.assertEqual((waiting["job"], waiting["prints"]), (newest, 1))
+        self.assertFalse(self.state()["jobs"][1]["lines"][0]["parts"][0]["kept"])
+        self.host.page(do="assign", id=newest, line=0, spool=silver)
+        self.assertTrue(self.state()["jobs"][0]["lines"][0]["parts"][0]["kept"])
+        self.send([(1, grey, 1)])
+        self.assertEqual((self.left(silver), self.state()["waiting"]), (974, []))
+        self.host.page(do="assign", id=newest, line=0, spool=silver, once=True)      # taken back afterwards
+        self.assertEqual(self.left(silver), 974)
+        self.send([(1, grey, 1)])
+        self.assertEqual((self.left(silver), len(self.state()["waiting"])), (974, 1))
+
+    def test_a_swap_for_one_print_keeps_an_earlier_answer(self):
+        silver, black = self.add("Silver", "#A8A9AD", GENERIC), self.add("Black")
+        self.send([(1, "#8E9089", 20)])
+        self.host.page(do="assign", id=self.state()["jobs"][0]["id"], line=0, spool=silver)
+        self.send([(1, "#8E9089", 5)])
+        self.host.page(do="assign", id=self.state()["jobs"][0]["id"], line=0, spool=black, once=True)
+        self.send([(1, "#8E9089", 1)])
+        self.assertEqual((self.left(silver), self.left(black)), (979, 995))
+
     def test_print_all_plates_adds_every_plate(self):
         black = self.add("Black")
         self.send([(1, BLACK, 10)], [(1, BLACK, 15)])
@@ -316,6 +406,16 @@ class Stopped(Case):
         self.host.page(do="fraction", id=job["id"], value=1)
         self.assertEqual(self.lefts(), (985.4, 991.75))
 
+    def test_a_combined_line_still_charges_each_filament_by_layer(self):
+        self.host.page(do="assign", id=self.state()["jobs"][0]["id"], line=1, spool=self.black)
+        self.report(gcode_state="RUNNING", layer_num=60)
+        self.report(gcode_state="FAILED")
+        black, red = self.used_at("layers", 59)
+        self.assertAlmostEqual(self.left(self.black), black + red - 1000, delta=0.011)
+        line, = self.state()["jobs"][0]["lines"]
+        self.assertAlmostEqual(line["used"], 1000 - self.left(self.black), delta=0.011)
+        self.assertEqual(self.texts().split("Deducted only")[1].count(" of Black"), 1)
+
     def test_progress_is_used_without_a_layer(self):
         self.report(gcode_state="RUNNING", mc_percent="0")
         self.report(mc_percent="30")
@@ -416,6 +516,10 @@ class Ams(Case):
         yes = self.host.notes[-1][2]
         self.assertTrue(yes() and yes())                     # a second press changes nothing
         self.assertEqual((self.left(yellow), len(self.state()["spools"])), (998.88, 4))
+        self.assertEqual(self.host.plugin.ledger.data["links"], {})      # another colour: it asks before it remembers
+        self.assertIn("Use Yellow PETG for neon yellow SUNLU PETG in later prints too?", self.texts())
+        self.assertEqual(self.texts().count("in later prints too?"), 1)
+        self.assertTrue(self.host.notes[-1][2]())
         self.send([(3, lime, 1.12)])
         self.assertEqual((self.left(yellow), self.state()["waiting"]), (997.76, []))
         fresh = self.add("Yellow PETG", "#FFF72B", preset="", type="PETG", in_use=True)
