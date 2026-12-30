@@ -87,7 +87,7 @@ Find it under **Prints** and press its line to open it. Then:
 | It failed or you stopped it | Usually nothing. Each colour is charged only what it had used by the layer it stopped on, purge included. |
 | The tab says it doesn't know where it stopped | **Where did it stop?**, and enter the layer or the percentage from the printer |
 | The layer it found is wrong | **Change where it stopped** |
-| It came off the wrong spool | **Wrong spool?**, and pick the right one |
+| It came off the wrong spool | **Wrong spool?**, and pick the right one. If several colours in your Orca project were printed from that spool, you can also move just one of them. |
 | You pressed Undo by mistake | **Deduct again** |
 
 ### When it asks you something

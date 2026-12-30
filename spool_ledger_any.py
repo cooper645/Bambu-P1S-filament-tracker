@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "1.2.0"
+# version = "1.2.1"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -60,7 +60,7 @@ from datetime import datetime, timezone
 
 import orca
 
-VERSION = "1.2.0"            # the same as in the header above
+VERSION = "1.2.1"            # the same as in the header above
 PLUGIN_ID = "328e10b4-36ea-4b25-bd7b-baf0992a6126"      # on Orca Cloud, and the name of this copy's data folder if it came from there
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
@@ -802,6 +802,21 @@ class Ledger:
         """Grams of a line that count: all of it, or for a stopped print what this filament used until then."""
         return line["grams"] * line.get("share", job["fraction"])
 
+    def entries(self, job):
+        """[[line number, ...]]: the lines of a print as the user sees them, one entry per spool.
+
+        A job has a line for each filament of the Orca project, and several of those can be printed from one spool.
+        They stay separate in the data, because a stopped print is charged by project filament. Lines from before
+        and after a newly entered weight stay apart too, as Undo only changes the later ones.
+        """
+        spools, groups = {s["id"]: s for s in self.data["spools"]}, {}
+        for index, line in enumerate(job["lines"]):
+            spool = spools.get(line.get("spool"))
+            key = (spool["id"], self.counts(job, line, spool)) if spool else \
+                (self.link_key(line), line.get("type"), line.get("ignored", False))
+            groups.setdefault(key, []).append(index)
+        return list(groups.values())
+
     def remaining(self, spool):
         used = sum(self.used(job, line)
                    for job in self.data["jobs"] for line in job["lines"]
@@ -1255,6 +1270,10 @@ class Ledger:
         except (IndexError, TypeError, ValueError):
             raise UserError("That print has changed. Try again.") from None
 
+    def _lines(self, job_id, indexes):
+        """The lines for one line number, or for the several of a combined entry."""
+        return [self._line(job_id, index) for index in (indexes if isinstance(indexes, list) and indexes else [indexes])]
+
     def _alike(self, line):
         """The line itself, plus every other one that waits for the same filament."""
         if line.get("spool"):
@@ -1265,21 +1284,22 @@ class Ledger:
 
     def assign(self, job_id, index, spool_id):
         with self.lock:
-            line, spool = self._line(job_id, index), self.spool(spool_id)
-            for item in self._alike(line):
+            lines, spool = self._lines(job_id, index), self.spool(spool_id)
+            for item in [item for line in lines for item in self._alike(line)]:
                 item["spool"], item["assigned_at"] = spool_id, time.time()
-            self._learn(line)
+            for line in lines:
+                self._learn(line)
+                if line["preset"]:
+                    self.data["links"][self.link_key(line)] = spool_id
             if len(self._twins(spool)) > 1:
                 self._put_in_use(spool)
-            if line["preset"]:
-                self.data["links"][self.link_key(line)] = spool_id
             self.save()
 
     def track_line(self, job_id, index, grams):
         """Start a spool from a print that is already sent. `grams` is what it held before that."""
         with self.lock:
-            line = self._line(job_id, index)
-            if line.get("spool"):
+            line, *more = self._lines(job_id, index)
+            if any(item.get("spool") for item in [line, *more]):
                 raise UserError("That print already has a spool.")
             spool = self.add_spools([{"name": spool_name(line), "preset": line["preset"], "color": line["color"],
                                       "type": line["type"], "remaining": grams, "sliced": True}])[0]
@@ -1347,9 +1367,14 @@ class Ledger:
             jobs = []
             for job in reversed(self.data["jobs"][-150:]):
                 lines = []
-                for line in job["lines"]:
-                    spool = by_id.get(line.get("spool"))
-                    lines.append({**line, "used": round(self.used(job, line), 2), "settled": bool(spool) and not self.counts(job, line, spool)})
+                for indexes in self.entries(job):
+                    parts = [job["lines"][index] for index in indexes]
+                    line, spool = parts[0], by_id.get(parts[0].get("spool"))
+                    lines.append({**line, "grams": round(sum(part["grams"] for part in parts), 2),
+                                  "used": round(sum(self.used(job, part) for part in parts), 2),
+                                  "settled": bool(spool) and not self.counts(job, line, spool),
+                                  "parts": [{key: part[key] for key in ("slot", "preset", "type", "color", "grams")} | {
+                                      "line": index, "used": round(self.used(job, part), 2)} for index, part in zip(indexes, parts)]})
                 jobs.append({k: job[k] for k in ("id", "at", "kind", "name", "fraction", "outcome")} | {
                     "lines": lines, "stop": job.get("stop"), "layers": len((self._shares(job, "layers") or [[0]])[0]) - 1})
             spools, rolls = [], self._rolls()
@@ -2185,11 +2210,15 @@ PAGE = r"""<!DOCTYPE html>
   function moveSheet(job, line) {
     var j = S.jobs.find(function (x) { return x.id === job; }), l = j && j.lines[line]; if (!l) return;
     if (!active().length) return fail("Add a spool first.");
-    open("Which spool did this use?", '<p class="muted">' + esc(j.name) + ', ' + g(l.grams) + ', sliced as ' + esc(short(l.preset) || l.type) + ' ' + dot(l.color) + '</p>' + chooser("m-spool", "Spool", active().concat(l.spool && spool(l.spool).retired ? [spool(l.spool)] : []), l.spool || "", l.spool ? "" : "A spool that is not listed yet") +
+    var all = l.parts.map(function (p) { return p.line; }), split = l.spool && all.length > 1;      // several filaments of the project came off this spool: one of them may be wrong
+    function sliced(p) { return 'sliced as ' + esc(short(p.preset) || p.type) + ' ' + dot(p.color); }
+    open("Which spool did this use?", '<p class="muted">' + esc(j.name) + ', ' + g(l.grams) + (split ? "" : ', ' + sliced(l)) + '</p>' + chooser("m-spool", "Spool", active().concat(l.spool && spool(l.spool).retired ? [spool(l.spool)] : []), l.spool || "", l.spool ? "" : "A spool that is not listed yet") +
+      (split ? '<label id="m-part-l">For which part of the print</label>' + picker("m-part", [{id: "", text: "All of it", html: '<span class="grow">All of it, ' + g(l.grams) + '</span>'}].concat(l.parts.map(function (p) {
+        return {id: String(p.line), text: "Filament " + p.slot, html: dot(p.color) + '<span class="grow">Filament ' + p.slot + ' in Orca, ' + esc(short(p.preset) || p.type) + '</span><span class="muted">' + g(p.grams) + '</span>'}; })), "", "") : "") +
       '<div id="m-new" hidden><label for="m-left">Filament it had before this print (g)</label><input id="m-left" inputmode="decimal" value="1000"></div>', "Save", function () {
       if (!val("m-spool")) return fail("Choose a spool.");
-      if (val("m-spool") === "new") return send({do: "track_line", id: job, line: line, remaining: val("m-left")});
-      send({do: "assign", id: job, line: line, spool: val("m-spool")}); });
+      if (val("m-spool") === "new") return send({do: "track_line", id: job, line: all, remaining: val("m-left")});
+      send({do: "assign", id: job, line: val("m-part") ? +val("m-part") : all, spool: val("m-spool")}); });
   }
   function stockSheet(slot) {
     var t = S.ams.find(function (x) { return x.slot === slot; });
@@ -2727,26 +2756,27 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         with ledger.lock:
             parts, open_lines, below, asks = [], 0, [], []
             loaded = {tray["spool"] for tray in self._trays() if tray["spool"]}
-            for index, line in enumerate(job["lines"]):
+            for entry in ledger.entries(job):
+                line, grams = job["lines"][entry[0]], sum(job["lines"][index]["grams"] for index in entry)
                 if not line["spool"]:
-                    guess = ledger.suggest(job["id"], index, loaded)
+                    guess = ledger.suggest(job["id"], entry[0], loaded)
                     if guess:
-                        asks.append((index, guess, f"Did the {show(line['grams'])} of {spool_name(line)} in "
+                        asks.append((entry, guess, f"Did the {show(grams)} of {spool_name(line)} in "
                                      f"\"{job['name']}\" come from {ledger.spool(guess)['name']}?"))
                     else:
                         open_lines += 1
                     continue
                 spool = ledger.spool(line["spool"])
                 left = ledger.remaining(spool)
-                parts.append(f"{show(line['grams'])} from {spool['name']} ({show(left)} left)")
+                parts.append(f"{show(grams)} from {spool['name']} ({show(left)} left)")
                 if left < 0 and spool["name"] not in below:
                     below.append(spool["name"])
         if parts:
             self._notify("RegularNotificationLevel", "Deducted " + ", ".join(parts) + ".",
                          "Undo", lambda: self._undo(job["id"]))
-        for index, guess, question in asks:
+        for entry, guess, question in asks:
             self._notify("WarningNotificationLevel", question + " If not, choose the spool in the Spools tab.",
-                         "Yes, use it", lambda index=index, guess=guess: self._confirm(job["id"], index, guess))
+                         "Yes, use it", lambda entry=entry, guess=guess: self._confirm(job["id"], entry, guess))
         if open_lines:
             self._notify("WarningNotificationLevel",
                          f"\"{job['name']}\" used filament that has no spool yet. Open the Spools tab to track it.")
@@ -2754,9 +2784,11 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             self._notify("WarningNotificationLevel",
                          f"{', '.join(below)}: should have run out by now. Correct its weight in the Spools tab.")
 
-    def _confirm(self, job_id, index, spool_id):
-        if not self.ledger.job(job_id)["lines"][index].get("spool"):       # else answered in the tab meanwhile
-            self.ledger.assign(job_id, index, spool_id)
+    def _confirm(self, job_id, entry, spool_id):
+        lines = self.ledger.job(job_id)["lines"]
+        open_lines = [index for index in entry if not lines[index].get("spool")]       # else answered in the tab meanwhile
+        if open_lines:
+            self.ledger.assign(job_id, open_lines, spool_id)
             self._push()
         return True
 
@@ -2773,9 +2805,10 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
                 with ledger.lock:
                     stop = job["stop"]
                     where = f"layer {stop['at']} of {stop['of']}" if "at" in stop else f"{stop['percent']}%"
-                    used = ", ".join(f"{show(ledger.used(job, line))} of "
-                                     f"{ledger.spool(line['spool'])['name'] if line['spool'] else spool_name(line)}"
-                                     for line in job["lines"])
+                    entries = [[job["lines"][index] for index in entry] for entry in ledger.entries(job)]
+                    used = ", ".join(f"{show(sum(ledger.used(job, line) for line in lines))} of "
+                                     f"{ledger.spool(lines[0]['spool'])['name'] if lines[0]['spool'] else spool_name(lines[0])}"
+                                     for lines in entries)
                 self._notify("RegularNotificationLevel",
                              f"\"{job['name']}\" stopped at {where}. Deducted only what it had used: {used}. "
                              "If that is not right, change it in the Spools tab.",
