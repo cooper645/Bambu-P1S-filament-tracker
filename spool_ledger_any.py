@@ -5,7 +5,7 @@
 # name = "Spool Ledger"
 # description = "Tracks how much filament is left on each spool. Deducts the sliced weight when a print is sent, with undo."
 # author = "cooper645"
-# version = "1.2.1"
+# version = "1.3.0"
 # ///
 """Spool Ledger: per-spool filament tracking for OrcaSlicer 2.5 and later.
 
@@ -60,7 +60,7 @@ from datetime import datetime, timezone
 
 import orca
 
-VERSION = "1.2.1"            # the same as in the header above
+VERSION = "1.3.0"            # the same as in the header above
 PLUGIN_ID = "328e10b4-36ea-4b25-bd7b-baf0992a6126"      # on Orca Cloud, and the name of this copy's data folder if it came from there
 DATA_FILE = "spool_ledger.json"
 ICON_FILE = "spools_tab.svg"
@@ -808,6 +808,15 @@ class Ledger:
         return bool(line["color"] and spool["color"]) and color_gap(line["color"], spool["color"]) > NEAR_COLOR \
             and color_name(line["color"]) != color_name(spool["color"])
 
+    @staticmethod
+    def swapped(line, spool):
+        """Whether a spool is clearly another filament than the one sliced, so only the user knows if later prints use it too.
+
+        The page has the same rule, see swapped() there. Without a preset there is nothing to remember the answer by.
+        """
+        return bool(line["preset"]) and (bool(spool["preset"]) and norm_preset(line["preset"]) != norm_preset(spool["preset"])
+                                         or bool(line["color"] and spool["color"]) and color_gap(line["color"], spool["color"]) > NEAR_COLOR)
+
     def entries(self, job):
         """[[line number, ...]]: the lines of a print as the user sees them, one entry per spool.
 
@@ -1282,15 +1291,22 @@ class Ledger:
 
     def _alike(self, line):
         """The line itself, plus every other one that waits for the same filament."""
-        if line.get("spool"):
-            return [line]
         key = self.link_key(line)
         return [line] + [other for _job, _index, other in self._waiting_lines()
                          if other is not line and self.link_key(other) == key]
 
-    def assign(self, job_id, index, spool_id):
+    def assign(self, job_id, index, spool_id, once=False):
+        """Say which spool printed a line. Later prints of that filament use it too, unless it was just this `once`."""
         with self.lock:
             lines, spool = self._lines(job_id, index), self.spool(spool_id)
+            if once:
+                links, same = self.data["links"], {spool_id, *(twin["id"] for twin in self._twins(spool))}
+                for line in lines:
+                    line["spool"], line["assigned_at"] = spool_id, time.time()
+                    if links.get(self.link_key(line)) in same:      # remembered earlier, and now taken back
+                        del links[self.link_key(line)]
+                self.save()
+                return
             for item in [item for line in lines for item in self._alike(line)]:
                 item["spool"], item["assigned_at"] = spool_id, time.time()
             for line in lines:
@@ -1381,6 +1397,7 @@ class Ledger:
                                   "settled": bool(spool) and not self.counts(job, line, spool),
                                   "parts": [{key: part[key] for key in ("slot", "preset", "type", "color", "grams")} | {
                                       "line": index, "used": round(self.used(job, part), 2),
+                                      "kept": bool(spool) and self.data["links"].get(self.link_key(part)) == spool["id"],
                                       "other": color_name(part["color"]) if spool and len(parts) > 1 and self._other_color(part, spool) else ""} for index, part in zip(indexes, parts)]})
                 jobs.append({k: job[k] for k in ("id", "at", "kind", "name", "fraction", "outcome")} | {
                     "lines": lines, "stop": job.get("stop"), "layers": len((self._shares(job, "layers") or [[0]])[0]) - 1})
@@ -1809,10 +1826,11 @@ PAGE = r"""<!DOCTYPE html>
   .veil { z-index: 1; position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; overflow: auto; }
   .sheet { background: var(--orca-bg); color: var(--orca-fg); border: 1px solid var(--orca-border); border-radius: 10px; padding: 18px 20px; width: 440px; max-width: 100%; }
   .sheet h2 { margin: 0 0 14px; padding-bottom: 11px; border-bottom: 1px solid var(--sl-line); } .sheet label { display: block; margin: 10px 0 3px; font-size: 12px; color: var(--sl-muted); }
-  .sheet input:not([type=color]):not([type=checkbox]):not([type=file]), .sheet select, .sheet textarea { width: 100%; }
+  .sheet input:not([type=color]):not([type=checkbox]):not([type=radio]):not([type=file]), .sheet select, .sheet textarea { width: 100%; }
   .sheet input[type=color] { width: 52px; height: 30px; padding: 2px; } .sheet details { margin-top: 16px; }
   .sheet .bar { margin-top: 18px; justify-content: flex-end; }
   .sheet label.pick { display: flex; gap: 8px; align-items: center; margin: 14px 0 0; font-size: 13px; color: var(--orca-fg); }
+  .keep:empty { display: none; } .keep { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--sl-soft); border-radius: 8px; background: var(--sl-panel); } .sheet .keep label.pick { margin-top: 8px; } .keep input { margin: 0; accent-color: var(--orca-accent); }
   .sheet.wide { width: 620px; } .sheet h3 { font-size: 13px; margin: 16px 0 4px; } .sheet ul, .sheet ol { margin: 0; padding-left: 20px; } .sheet li { margin: 4px 0; }
   .chooser { position: relative; } .field, .list [role=option] { display: flex; align-items: center; gap: 9px; min-height: 34px; padding: 5px 10px; cursor: default; user-select: none; -webkit-user-select: none; }
   .field { border: 1px solid var(--sl-outline); border-radius: 6px; } .field::after { content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0 2px; border: solid currentColor; border-width: 0 1.6px 1.6px 0; transform: rotate(45deg); } .field:focus-visible { outline: 2px solid var(--orca-accent); outline-offset: 1px; }
@@ -2026,9 +2044,9 @@ PAGE = r"""<!DOCTYPE html>
     return Object.keys(groups).map(function (k) { return groups[k]; }).sort(function (a, b) {
       return (S.sort === "color" ? a[0].tone - b[0].tone : S.sort === "left" ? left(a) - left(b) : S.sort === "type" ? !a[0].kind - !b[0].kind || a[0].kind.localeCompare(b[0].kind) : 0) || byName(a, b); });
   }
+  function gap(one, two) { return Math.sqrt([1, 3, 5].reduce(function (t, i) { return t + Math.pow(parseInt(one.substr(i, 2), 16) - parseInt(two.substr(i, 2), 16), 2); }, 0)); }
   function near(color) {      // the everyday name of a colour, so that "olive" finds #6B7339
-    function gap(c) { return [1, 3, 5].reduce(function (t, i) { return t + Math.pow(parseInt(c.substr(i, 2), 16) - parseInt(color.substr(i, 2), 16), 2); }, 0); }
-    return color ? COLORS.reduce(function (a, b) { return gap(b[1]) < gap(a[1]) ? b : a; })[0] : "";
+    return color ? COLORS.reduce(function (a, b) { return gap(b[1], color) < gap(a[1], color) ? b : a; })[0] : "";
   }
   function found(s) {
     var text = [s.name, s.preset, s.kind, s.shade, near(s.color), s.color].join(" ").toLowerCase();
@@ -2069,11 +2087,11 @@ PAGE = r"""<!DOCTYPE html>
     var again = j.outcome === "stored" || j.outcome === "cancelled" ? "Deduct" : "Deduct again";
     function act(button, help) { return '<div class="act">' + button + '<span class="sub muted">' + help + '</span></div>'; }
     var where = btn("part", j.id, ask ? "Where did it stop?" : j.stop ? "Change where it stopped" : "Only part used", ask ? "main" : "quiet");
-    return head + '<div class="body">' + (!j.lines.length ? '<span class="muted">Nothing was deducted. Enter the weight under Settings and tools, Log use.</span>' : "") + j.lines.map(function (l, i) {
+    return head + '<div class="body">' + (!j.lines.length ? '<span class="muted">Nothing was deducted. Enter the weight under Settings and tools, Log use.</span>' : "") + j.lines.map(function (l) {
       var s = l.spool && spool(l.spool);
       return '<div class="line"><span class="num">' + g(part ? l.used : l.grams) + '</span>' + lineDot(l) + '<span>' + (s ? esc(s.name) + nth(s) : esc(short(l.preset) || l.type)) + '</span>' + (!s || s.retired ? '<span class="muted">' + (s ? "finished" : "no spool") + '</span>' : "") +
         l.parts.filter(function (p) { return p.other; }).map(function (p) { return '<span class="muted">' + g(part ? p.used : p.grams) + ' sliced as ' + p.other.toLowerCase() + '</span>'; }).join("") +
-        (l.settled ? '<span class="muted">before the last weight you set</span>' : "") + '<button class="link" data-act="move" data-id="' + j.id + '" data-line="' + i + '">' + (s ? "Wrong spool?" : "Pick a spool") + '</button></div>';
+        (l.settled ? '<span class="muted">before the last weight you set</span>' : "") + '<button class="link" data-act="move" data-id="' + j.id + '" data-line="' + l.parts[0].line + '">' + (s ? "Wrong spool?" : "Pick a spool") + '</button></div>';
     }).join("") + (!j.lines.length ? "" : (mine.length && !open.length ? '<p class="sub muted">You set the spool\'s weight after this print, so these buttons no longer change it.</p>' : "") +
       (part ? (ask ? act(where, "The whole print is still deducted, because the printer did not say where it stopped.") : "") + act(btn("undo", j.id, "Undo"), open.length ? "Puts " + g(sum) + " back on your " + many + "." : "") + (ask ? "" : act(where, j.stop ? "If that is not right." : "If it stopped before the end.")) :
         act(btn("redo", j.id, again), open.length ? "Takes " + g(sum) + " off your " + many + "." : ""))) + '</div>';
@@ -2215,18 +2233,34 @@ PAGE = r"""<!DOCTYPE html>
       send({do: "add_roll", id: s.id, count: val("r-count"), remaining: val("r-left"), slot: slot && $("r-now").checked ? slot : ""}); });
     rollCount(); $("r-count").select();
   }
-  function moveSheet(job, line) {
-    var j = S.jobs.find(function (x) { return x.id === job; }), l = j && j.lines[line]; if (!l) return;
+  function swapped(p, s) {      // clearly another filament than the one sliced: the same rule as swapped() in the ledger
+    function preset(x) { return x.preset.trim().replace(/\s+/g, " ").toLowerCase(); }
+    return !!p.preset && (!!s.preset && preset(p) !== preset(s) || !!(p.color && s.color) && gap(p.color, s.color) > %NEAR%);
+  }
+  var moving = null;      // the line of the open moveSheet
+  function movingParts() { return moving.parts.filter(function (p) { return !val("m-part") || String(p.line) === val("m-part"); }); }
+  function askKeep() {      // a spool that is not what was sliced: just this time, or from now on?
+    var s = spool(val("m-spool")), parts = s ? movingParts().filter(function (p) { return swapped(p, s); }) : [], now = "", seen = {};
+    if (parts.length && s.id === moving.spool) now = parts.every(function (p) { return p.kept; }) ? "yes" : "no";      // what holds until now
+    $("m-keep").innerHTML = !parts.length ? "" : '<div id="m-keep-l">Next time you print ' + parts.filter(function (p) { var k = p.preset + p.color; return !seen[k] && (seen[k] = true); }).map(function (p) { return dot(p.color) + " " + esc(short(p.preset)); }).join(" or ") + ', use this spool again?</div>' +
+      [["no", "No, it was just for this print"], ["yes", "Yes, remember it"]].map(function (o) {
+        return '<label class="pick"><input type="radio" name="m-keep" value="' + o[0] + '"' + (now === o[0] ? " checked" : "") + '>' + o[1] + '</label>'; }).join("");
+  }
+  function moveSheet(job, line, suggest) {      // `line` is a line number in the saved print, which can be anywhere in a combined line
+    var j = S.jobs.find(function (x) { return x.id === job; }), l = j && j.lines.find(function (x) { return x.parts.some(function (p) { return p.line === line; }); }); if (!l) return;
     if (!active().length) return fail("Add a spool first.");
     var all = l.parts.map(function (p) { return p.line; }), split = l.spool && all.length > 1;      // several filaments of the project came off this spool: one of them may be wrong
     function sliced(p) { return 'sliced as ' + esc(short(p.preset) || p.type) + ' ' + dot(p.color); }
-    open("Which spool did this use?", '<p class="muted">' + esc(j.name) + ', ' + g(l.grams) + (split ? "" : ', ' + sliced(l)) + '</p>' + chooser("m-spool", "Spool", active().concat(l.spool && spool(l.spool).retired ? [spool(l.spool)] : []), l.spool || "", l.spool ? "" : "A spool that is not listed yet") +
+    open("Which spool did this use?", '<p class="muted">' + esc(j.name) + ', ' + g(l.grams) + (split ? "" : ', ' + sliced(l)) + '</p>' + chooser("m-spool", "Spool", active().concat(l.spool && spool(l.spool).retired ? [spool(l.spool)] : []), l.spool || suggest || "", l.spool ? "" : "A spool that is not listed yet") +
       (split ? '<label id="m-part-l">For which part of the print</label>' + picker("m-part", [{id: "", text: "All of it", html: '<span class="grow">All of it, ' + g(l.grams) + '</span>'}].concat(l.parts.map(function (p) {
         return {id: String(p.line), text: "Filament " + p.slot, html: dot(p.color) + '<span class="grow">Filament ' + p.slot + ' in Orca, ' + esc(short(p.preset) || p.type) + '</span><span class="muted">' + g(p.grams) + '</span>'}; })), "", "") : "") +
-      '<div id="m-new" hidden><label for="m-left">Filament it had before this print (g)</label><input id="m-left" inputmode="decimal" value="1000"></div>', "Save", function () {
+      '<div id="m-keep" class="keep" role="radiogroup" aria-labelledby="m-keep-l"></div><div id="m-new" hidden><label for="m-left">Filament it had before this print (g)</label><input id="m-left" inputmode="decimal" value="1000"></div>', "Save", function () {
       if (!val("m-spool")) return fail("Choose a spool.");
       if (val("m-spool") === "new") return send({do: "track_line", id: job, line: all, remaining: val("m-left")});
-      send({do: "assign", id: job, line: val("m-part") ? +val("m-part") : all, spool: val("m-spool")}); });
+      var keep = $("m-keep").querySelector(":checked");
+      if ($("m-keep").innerHTML && !keep) return fail("Choose if later prints use this spool too.");
+      send({do: "assign", id: job, line: val("m-part") ? +val("m-part") : all, spool: val("m-spool"), once: !!keep && keep.value === "no"}); });
+    moving = l; askKeep();
   }
   function stockSheet(slot) {
     var t = S.ams.find(function (x) { return x.slot === slot; });
@@ -2263,7 +2297,7 @@ PAGE = r"""<!DOCTYPE html>
       '<h3>When you change a spool</h3><ul><li><b>Another filament or colour:</b> load it and set it on the Device page. It shows up here with Track it. The old spool moves to In stock and keeps its weight.</li><li><b>A spool you have in stock:</b> press <b>Move to AMS</b> next to it and choose the slot.</li><li><b>You took a spool out:</b> press <b>Move to stock</b> under its slot.</li>' +
       '<li><b>A new roll of the same filament:</b> press <b>Edit</b>, then <b>Add a roll</b>. It waits in stock as a spare, or goes in the slot right away. Bought a few? Say how many.</li><li><b>Back to an older one of the same filament:</b> press <b>Move to AMS</b> next to it. Without an AMS, press <b>Use this one</b>.</li><li><b>A spool is empty:</b> press <b>Edit</b>, then <b>Spool is finished</b>.</li></ul>' +
       '<h3>When a print goes wrong</h3><ul><li><b>It never started:</b> open it under Prints and press <b>Undo</b>.</li><li><b>It failed or you stopped it:</b> nothing to do. Each colour is charged only what it had used by the layer it stopped on. If the printer did not report the layer, you are asked for it.</li><li><b>That layer is wrong:</b> press <b>Change where it stopped</b>.</li><li><b>It came off the wrong spool:</b> press <b>Wrong spool?</b></li></ul>' +
-      '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered.</li>' +
+      '<h3>Good to know</h3><ul><li>The weight comes off when you send the print, not when it finishes.</li><li>If a colour does not clearly match a spool, you are asked once and the answer is remembered. If you used another spool just for one print, say so when it asks.</li>' +
       '<li>Prints started on the printer itself are not seen. Add them under Settings and tools, <b>Log use</b>.</li><li>If a weight looks off, press <b>Edit</b> and enter the right one.</li><li>A new name or colour also shows on past prints with that spool. If it is really another spool, press <b>Add as another spool</b> while you edit.</li><li>Everything stays on this computer, unless you connect Home Assistant. <b>Save a backup</b> under Settings and tools makes a copy.</li></ul>' +
       '<h3>Report a problem</h3><p>Tell us on GitHub, with a free account. ' + btn("report", "", "Report a problem", "link").replace("<button", '<button type="button"') + '</p>' +
       '<p class="sub muted">Spool Ledger is free. ' + btn("coffee", "", "Buy me a coffee", "link").replace("<button", '<button type="button"') + '</p>', "Close", close);
@@ -2304,7 +2338,8 @@ PAGE = r"""<!DOCTYPE html>
     else if (a === "track") { p = S.untracked.find(function (x) { return String(x.slot) === id; }); send({do: "add_spool", spools: [{name: short(p.preset), preset: p.preset, color: p.color, remaining: val("u-" + id)}]}); }
     else if (a === "track-ams" || a === "track-all") send({do: "add_spool", spools: S.ams.filter(function (t) { return a === "track-all" ? free(t) : t.slot === id; }).map(function (t) {
       return {name: t.name, type: t.type, color: t.color, remaining: val("a-" + t.slot)}; })});
-    else if (a === "confirm") send({do: "assign", id: id, line: +b.dataset.line, spool: b.dataset.spool});
+    else if (a === "confirm") { p = S.waiting.find(function (w) { return w.job === id && w.line === +b.dataset.line; });
+      if (p && swapped(p, spool(b.dataset.spool)) && S.jobs.some(function (j) { return j.id === id; })) moveSheet(id, p.line, b.dataset.spool); else send({do: "assign", id: id, line: +b.dataset.line, spool: b.dataset.spool}); }
     else if (a === "another") { fail(""); sheet(null, true); } else if (a === "roll") rollSheet(spool(id)); else if (a === "swap") spoolSheet(null, id);
     else if (a === "fold") { unfolded[id] = b.getAttribute("aria-expanded") !== "true"; render(); } else if (a === "theme") send({do: "theme", value: id});
     else if (a === "track-line") send({do: "track_line", id: id, line: +b.dataset.line, remaining: val("w-" + id + "-" + b.dataset.line)});
@@ -2334,7 +2369,7 @@ PAGE = r"""<!DOCTYPE html>
     if (t.closest("#many")) {
       if (/-color$/.test(t.id)) { var own = $(t.id.replace(/color$/, "own")); own.hidden = t.value !== "other"; if (!own.hidden) own.click(); else $(t.id.replace(/color$/, "name")).focus(); }
       manyCount();
-    } else if (t.id === "f-color") colorSet(); else if (t.id === "m-spool") $("m-new").hidden = t.value !== "new"; else if (t.id === "low") send({do: "low", grams: t.value}); else if (t.id === "sort") send({do: "sort", value: t.value});
+    } else if (t.id === "f-color") colorSet(); else if (t.id === "m-spool") { $("m-new").hidden = t.value !== "new"; askKeep(); } else if (t.id === "m-part") askKeep(); else if (t.name === "m-keep") fail(""); else if (t.id === "low") send({do: "low", grams: t.value}); else if (t.id === "sort") send({do: "sort", value: t.value});
     else if (t.id === "f-from") { if (t.value) fill(sources()[+t.value]); else { $("f-preset").value = ""; $("f-name").value = ""; $("f-type").value = ""; $("modal").querySelector("details").open = true; $("f-preset").focus(); } }
     else if (t.id === "b-file" && t.files[0]) { var r = new FileReader(); r.onload = function () { $("b-text").value = r.result; send({do: "restore_preview", text: r.result}); }; r.onerror = function () { fail("That file could not be read. Paste its contents instead."); }; r.readAsText(t.files[0]); }
   });
@@ -2467,7 +2502,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
             theme = self.ledger.data["theme"]      # set from the start, so the other theme never flashes up
         except (OSError, UserError):               # the page asks again and shows why
             theme = "system"
-        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1).replace("%ICON%", ICON.strip()).replace("%CUP%", CUP).replace("%QR%", COFFEE_QR).replace("%REPORT%", PAGES["report"]).replace("%COFFEE%", PAGES["coffee"]).replace("%WORKS%", PAGES["works"]).replace("%VERSION%", VERSION)
+        return PAGE.replace('data-theme="system"', f'data-theme="{theme}"', 1).replace("%ICON%", ICON.strip()).replace("%CUP%", CUP).replace("%QR%", COFFEE_QR).replace("%NEAR%", str(NEAR_COLOR)).replace("%REPORT%", PAGES["report"]).replace("%COFFEE%", PAGES["coffee"]).replace("%WORKS%", PAGES["works"]).replace("%VERSION%", VERSION)
 
     @property
     def ledger(self):
@@ -2544,7 +2579,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         elif action == "stop":
             ledger.stop_by_hand(item, msg.get("layer"), msg.get("percent"))
         elif action == "assign":
-            ledger.assign(item, msg.get("line"), msg.get("spool"))
+            ledger.assign(item, msg.get("line"), msg.get("spool"), msg.get("once") is True)
         elif action == "track_line":
             ledger.track_line(item, msg.get("line"), msg.get("remaining"))
         elif action == "ignore":
@@ -2649,7 +2684,7 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         if self._problem:
             return say(False, "The last job was not tracked", self._problem)
         if state["waiting"]:
-            return say(False, "One thing to do", "Say below which spool a filament came from. You are asked once per filament.")
+            return say(False, "One thing to do", "Say below which spool a filament came from. Your answer can count for later prints too.")
         if not any(not s["retired"] for s in state["spools"]):
             return say(False, "Not tracking yet", "Track a filament below to start." if state["ams"] or state["untracked"]
                        else "Add your first spool to start.")
@@ -2796,7 +2831,20 @@ class SpoolLedger(orca.pages.PagesPluginCapabilityBase):
         lines = self.ledger.job(job_id)["lines"]
         open_lines = [index for index in entry if not lines[index].get("spool")]       # else answered in the tab meanwhile
         if open_lines:
-            self.ledger.assign(job_id, open_lines, spool_id)
+            with self.ledger.lock:
+                line, spool = lines[open_lines[0]], self.ledger.spool(spool_id)
+                once, name, sliced = self.ledger.swapped(line, spool), spool["name"], f"{color_name(line['color']).lower()} {spool_name(line)}".strip()
+            self.ledger.assign(job_id, open_lines, spool_id, once)
+            self._push()
+            if once:
+                self._notify("RegularNotificationLevel", f"Use {name} for {sliced} in later prints too? If it was just for this print, close this.",
+                             "Yes, remember it", lambda: self._remember(job_id, open_lines, spool_id))
+        return True
+
+    def _remember(self, job_id, indexes, spool_id):
+        lines = self.ledger.job(job_id)["lines"]
+        if all(lines[index].get("spool") == spool_id for index in indexes):       # else corrected in the tab meanwhile
+            self.ledger.assign(job_id, indexes, spool_id)
             self._push()
         return True
 

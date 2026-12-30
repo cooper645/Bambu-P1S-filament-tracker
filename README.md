@@ -92,7 +92,9 @@ Find it under **Prints** and press its line to open it. Then:
 
 ### When it asks you something
 
-If a print's colour doesn't clearly match one of your spools, nothing is taken off yet. The tab asks, for example, "Was this SUNLU PETG your Yellow PETG?" Press **Yes, use it**, or pick another spool. It remembers your answer.
+If a print's colour doesn't clearly match one of your spools, nothing is taken off yet. The tab asks, for example, "Was this SUNLU PETG your Yellow PETG?" Press **Yes, use it**, or pick another spool.
+
+If the spool is another colour or preset than the project, it also asks if later prints should use it again. Choose **No, it was just for this print** if you only swapped this once. To change that later, press **Wrong spool?** on that print.
 
 ## See your spools on your phone
 
@@ -148,7 +150,7 @@ Weigh it on a kitchen scale and subtract the weight of the empty spool. You can 
 Orca doesn't tell the plugin about those. Add the weight under **Settings and tools > Log use**.
 
 **I picked a different AMS slot while sending the print.**
-Plugins can't see that choice. Press **Wrong spool?** on that print.
+Plugins can't see that choice. Press **Wrong spool?** on that print and pick the spool you used. It asks if that was just for this print.
 
 **I have two identical spools.**
 Orca can't tell them apart. Prints use the one you used last until it is empty, then the other one takes over. To switch sooner, press **Move to AMS** next to the other one. Without an AMS, press **Use this one**.

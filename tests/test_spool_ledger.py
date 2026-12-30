@@ -172,6 +172,36 @@ class Printing(Case):
         self.assertEqual([(l["spool"], l["grams"], l["settled"]) for l in lines], [(black, 20, True), (black, 5, False)])
         self.assertEqual((self.left(black), self.left(other)), (895, 1000))
 
+    def test_a_swap_for_one_print_is_not_remembered(self):
+        """The project was grey, but another AMS slot was picked while sending it."""
+        grey, silver = "#8E9089", self.add("Silver", "#A8A9AD", GENERIC)
+        self.add("Black")
+        self.send([(1, grey, 20)])
+        self.send([(1, grey, 5)])
+        newest, oldest = [job["id"] for job in self.state()["jobs"]]
+        self.host.page(do="assign", id=oldest, line=0, spool=silver, once=True)
+        self.assertEqual(self.left(silver), 980)
+        waiting, = self.state()["waiting"]                      # the other print is a question of its own
+        self.assertEqual((waiting["job"], waiting["prints"]), (newest, 1))
+        self.assertFalse(self.state()["jobs"][1]["lines"][0]["parts"][0]["kept"])
+        self.host.page(do="assign", id=newest, line=0, spool=silver)
+        self.assertTrue(self.state()["jobs"][0]["lines"][0]["parts"][0]["kept"])
+        self.send([(1, grey, 1)])
+        self.assertEqual((self.left(silver), self.state()["waiting"]), (974, []))
+        self.host.page(do="assign", id=newest, line=0, spool=silver, once=True)      # taken back afterwards
+        self.assertEqual(self.left(silver), 974)
+        self.send([(1, grey, 1)])
+        self.assertEqual((self.left(silver), len(self.state()["waiting"])), (974, 1))
+
+    def test_a_swap_for_one_print_keeps_an_earlier_answer(self):
+        silver, black = self.add("Silver", "#A8A9AD", GENERIC), self.add("Black")
+        self.send([(1, "#8E9089", 20)])
+        self.host.page(do="assign", id=self.state()["jobs"][0]["id"], line=0, spool=silver)
+        self.send([(1, "#8E9089", 5)])
+        self.host.page(do="assign", id=self.state()["jobs"][0]["id"], line=0, spool=black, once=True)
+        self.send([(1, "#8E9089", 1)])
+        self.assertEqual((self.left(silver), self.left(black)), (979, 995))
+
     def test_print_all_plates_adds_every_plate(self):
         black = self.add("Black")
         self.send([(1, BLACK, 10)], [(1, BLACK, 15)])
@@ -486,6 +516,10 @@ class Ams(Case):
         yes = self.host.notes[-1][2]
         self.assertTrue(yes() and yes())                     # a second press changes nothing
         self.assertEqual((self.left(yellow), len(self.state()["spools"])), (998.88, 4))
+        self.assertEqual(self.host.plugin.ledger.data["links"], {})      # another colour: it asks before it remembers
+        self.assertIn("Use Yellow PETG for neon yellow SUNLU PETG in later prints too?", self.texts())
+        self.assertEqual(self.texts().count("in later prints too?"), 1)
+        self.assertTrue(self.host.notes[-1][2]())
         self.send([(3, lime, 1.12)])
         self.assertEqual((self.left(yellow), self.state()["waiting"]), (997.76, []))
         fresh = self.add("Yellow PETG", "#FFF72B", preset="", type="PETG", in_use=True)
