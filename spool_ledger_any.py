@@ -802,6 +802,12 @@ class Ledger:
         """Grams of a line that count: all of it, or for a stopped print what this filament used until then."""
         return line["grams"] * line.get("share", job["fraction"])
 
+    @staticmethod
+    def _other_color(line, spool):
+        """Whether a filament was sliced in clearly another colour than its spool, so a wrong match stays visible."""
+        return bool(line["color"] and spool["color"]) and color_gap(line["color"], spool["color"]) > NEAR_COLOR \
+            and color_name(line["color"]) != color_name(spool["color"])
+
     def entries(self, job):
         """[[line number, ...]]: the lines of a print as the user sees them, one entry per spool.
 
@@ -1374,7 +1380,8 @@ class Ledger:
                                   "used": round(sum(self.used(job, part) for part in parts), 2),
                                   "settled": bool(spool) and not self.counts(job, line, spool),
                                   "parts": [{key: part[key] for key in ("slot", "preset", "type", "color", "grams")} | {
-                                      "line": index, "used": round(self.used(job, part), 2)} for index, part in zip(indexes, parts)]})
+                                      "line": index, "used": round(self.used(job, part), 2),
+                                      "other": color_name(part["color"]) if spool and len(parts) > 1 and self._other_color(part, spool) else ""} for index, part in zip(indexes, parts)]})
                 jobs.append({k: job[k] for k in ("id", "at", "kind", "name", "fraction", "outcome")} | {
                     "lines": lines, "stop": job.get("stop"), "layers": len((self._shares(job, "layers") or [[0]])[0]) - 1})
             spools, rolls = [], self._rolls()
@@ -2065,6 +2072,7 @@ PAGE = r"""<!DOCTYPE html>
     return head + '<div class="body">' + (!j.lines.length ? '<span class="muted">Nothing was deducted. Enter the weight under Settings and tools, Log use.</span>' : "") + j.lines.map(function (l, i) {
       var s = l.spool && spool(l.spool);
       return '<div class="line"><span class="num">' + g(part ? l.used : l.grams) + '</span>' + lineDot(l) + '<span>' + (s ? esc(s.name) + nth(s) : esc(short(l.preset) || l.type)) + '</span>' + (!s || s.retired ? '<span class="muted">' + (s ? "finished" : "no spool") + '</span>' : "") +
+        l.parts.filter(function (p) { return p.other; }).map(function (p) { return '<span class="muted">' + g(part ? p.used : p.grams) + ' sliced as ' + p.other.toLowerCase() + '</span>'; }).join("") +
         (l.settled ? '<span class="muted">before the last weight you set</span>' : "") + '<button class="link" data-act="move" data-id="' + j.id + '" data-line="' + i + '">' + (s ? "Wrong spool?" : "Pick a spool") + '</button></div>';
     }).join("") + (!j.lines.length ? "" : (mine.length && !open.length ? '<p class="sub muted">You set the spool\'s weight after this print, so these buttons no longer change it.</p>' : "") +
       (part ? (ask ? act(where, "The whole print is still deducted, because the printer did not say where it stopped.") : "") + act(btn("undo", j.id, "Undo"), open.length ? "Puts " + g(sum) + " back on your " + many + "." : "") + (ask ? "" : act(where, j.stop ? "If that is not right." : "If it stopped before the end.")) :

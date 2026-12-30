@@ -141,6 +141,13 @@ class Printing(Case):
         self.assertEqual(self.host.page(do="assign", id=job, line=[0, 9], spool=black)["type"], "error")
         self.assertEqual(self.left(other), 975)
 
+    def test_a_combined_line_names_a_part_sliced_in_another_colour(self):
+        black = self.add("Black")
+        self.send([(1, BLACK, 20), (2, "#8F9389", 1.34), (3, "#202020", 2)])
+        self.host.page(do="assign", id=self.state()["jobs"][0]["id"], line=1, spool=black)
+        line, = self.state()["jobs"][0]["lines"]
+        self.assertEqual([p["other"] for p in line["parts"]], ["", "Grey", ""])
+
     def test_a_combined_line_without_a_spool(self):
         yellow = self.add("Yellow", "#FFFF00")
         self.send([(1, BLACK, 20), (3, BLACK, 5)])
